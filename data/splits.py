@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 from sklearn.model_selection import train_test_split
@@ -24,9 +28,26 @@ CVB_COLUMNS = (
 )
 FBSI_EXPECTED_SCORES = (0.0, 0.5, 1.0, 2.0, 3.0, 4.0)
 DEFAULT_SEED = 42
+DEFAULT_SPLITS_DIR = Path(__file__).resolve().parent / "splits"
 
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 _FBSI_REQUIRED_CSV_COLUMNS = {"name_id", "score", "farm", "adjustment"}
+_FBSI_DTYPES: dict[str, Any] = {
+    "name_id": str,
+    "image_path": str,
+    "score": float,
+    "farm": int,
+    "adjustment": str,
+    "split": str,
+}
+_CVB_DTYPES: dict[str, Any] = {
+    "clip_id": str,
+    "beh_code": str,
+    "dominant_behavior": str,
+    "num_frames": int,
+    "recording_prefix": str,
+    "split": str,
+}
 
 
 def _index_fbsi_images(fbsi_path: Path) -> dict[str, str]:
@@ -227,3 +248,179 @@ def generate_cvb_splits(
         "val": _format_cvb_split(val_df, "val"),
         "test": _format_cvb_split(test_df, "test"),
     }
+
+
+def _validate_split_keys(splits: dict[str, pd.DataFrame], dataset_name: str) -> None:
+    expected = set(VALID_SPLITS)
+    actual = set(splits.keys())
+    if actual != expected:
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        raise ValueError(
+            f"Chaves de split inválidas para {dataset_name}: "
+            f"esperado {sorted(expected)}, faltando={missing}, extras={extra}"
+        )
+
+
+def _write_dataset_splits(
+    splits: dict[str, pd.DataFrame],
+    *,
+    dataset_name: str,
+    stratify_by: str,
+    formatter: Callable[[pd.DataFrame, str], pd.DataFrame],
+    out_dir: Path,
+) -> dict[str, Any]:
+    splits_meta: dict[str, dict[str, Any]] = {}
+    total = 0
+    for split_name in VALID_SPLITS:
+        formatted_df = formatter(splits[split_name], split_name)
+        csv_name = f"{dataset_name}_{split_name}.csv"
+        csv_path = out_dir / csv_name
+        with csv_path.open("w", encoding="utf-8", newline="") as fh:
+            formatted_df.to_csv(fh, index=False, lineterminator="\n")
+
+        sha256_hex = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+        counts = formatted_df[stratify_by].value_counts()
+        class_counts = {str(cls_key): int(cnt) for cls_key, cnt in counts.items()}
+        count = int(len(formatted_df))
+        total += count
+        splits_meta[split_name] = {
+            "file": csv_name,
+            "count": count,
+            "sha256": sha256_hex,
+            "class_counts": class_counts,
+        }
+
+    return {
+        "total": total,
+        "stratify_by": stratify_by,
+        "splits": splits_meta,
+    }
+
+
+def save_splits(
+    fbsi_splits: dict[str, pd.DataFrame],
+    cvb_splits: dict[str, pd.DataFrame],
+    output_dir: Path | str = DEFAULT_SPLITS_DIR,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Persiste os 6 CSVs determinísticos (LF, UTF-8) e ``splits_metadata.json``."""
+    _validate_split_keys(fbsi_splits, "fbsi")
+    _validate_split_keys(cvb_splits, "cvb")
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    metadata: dict[str, Any] = {
+        "seed": int(seed),
+        "target_ratios": {"train": 0.70, "val": 0.15, "test": 0.15},
+        "datasets": {
+            "fbsi": _write_dataset_splits(
+                fbsi_splits,
+                dataset_name="fbsi",
+                stratify_by="score",
+                formatter=_format_fbsi_split,
+                out_dir=out_dir,
+            ),
+            "cvb": _write_dataset_splits(
+                cvb_splits,
+                dataset_name="cvb",
+                stratify_by="beh_code",
+                formatter=_format_cvb_split,
+                out_dir=out_dir,
+            ),
+        },
+    }
+
+    meta_path = out_dir / "splits_metadata.json"
+    payload = json.dumps(metadata, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    with meta_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(payload)
+
+    return metadata
+
+
+def _load_split_csv(
+    dataset_name: str,
+    split: str,
+    splits_dir: Path | str,
+    columns: tuple[str, ...],
+    dtypes: dict[str, Any],
+) -> pd.DataFrame:
+    if not isinstance(split, str) or split not in VALID_SPLITS:
+        raise ValueError(f"Nome de split inválido: {split!r}. Valores aceitos: {VALID_SPLITS}.")
+
+    csv_path = Path(splits_dir) / f"{dataset_name}_{split}.csv"
+    if not csv_path.is_file():
+        raise FileNotFoundError(f"Arquivo de split não encontrado: {csv_path}")
+
+    df = pd.read_csv(
+        csv_path,
+        usecols=list(columns),
+        dtype=dtypes,
+        keep_default_na=False,
+    )
+    df = df.loc[:, list(columns)]
+    for col, col_dtype in dtypes.items():
+        df[col] = df[col].astype(col_dtype)
+    return df
+
+
+def load_fbsi_split(
+    split: str,
+    splits_dir: Path | str = DEFAULT_SPLITS_DIR,
+) -> pd.DataFrame:
+    """Carrega um split salvo (``train``, ``val`` ou ``test``) do dataset FBSI."""
+    return _load_split_csv("fbsi", split, splits_dir, FBSI_COLUMNS, _FBSI_DTYPES)
+
+
+def load_cvb_split(
+    split: str,
+    splits_dir: Path | str = DEFAULT_SPLITS_DIR,
+) -> pd.DataFrame:
+    """Carrega um split salvo (``train``, ``val`` ou ``test``) do dataset CVB."""
+    return _load_split_csv("cvb", split, splits_dir, CVB_COLUMNS, _CVB_DTYPES)
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Gera e persiste splits determinísticos 70/15/15 para FBSI e CVB.",
+    )
+    parser.add_argument(
+        "--fbsi-dir",
+        type=Path,
+        default=Path("dados/FBSI_dataset"),
+        help="Diretório raiz do dataset FBSI (padrão: dados/FBSI_dataset).",
+    )
+    parser.add_argument(
+        "--cvb-dir",
+        type=Path,
+        default=Path("dados/CVB_dataset"),
+        help="Diretório raiz do dataset CVB (padrão: dados/CVB_dataset).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_SPLITS_DIR,
+        help="Diretório de saída dos splits (padrão: data/splits).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Seed determinística (padrão: {DEFAULT_SEED}).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Ponto de entrada CLI para geração e persistência dos splits (`python -m data.splits`)."""
+    args = _build_arg_parser().parse_args(argv)
+    fbsi_splits = generate_fbsi_splits(args.fbsi_dir, seed=args.seed)
+    cvb_splits = generate_cvb_splits(args.cvb_dir, seed=args.seed)
+    save_splits(fbsi_splits, cvb_splits, output_dir=args.output_dir, seed=args.seed)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

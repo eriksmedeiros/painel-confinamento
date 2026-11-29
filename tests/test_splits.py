@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -7,11 +8,16 @@ import pytest
 from data.splits import (
     CVB_COLUMNS,
     DEFAULT_SEED,
+    DEFAULT_SPLITS_DIR,
     FBSI_COLUMNS,
     FBSI_EXPECTED_SCORES,
     VALID_SPLITS,
     generate_cvb_splits,
     generate_fbsi_splits,
+    load_cvb_split,
+    load_fbsi_split,
+    main,
+    save_splits,
 )
 
 SCORE_DIR_NAMES = {
@@ -467,3 +473,218 @@ def test_generate_cvb_splits_empty_annotations_raises_value_error(tmp_path: Path
 
     with pytest.raises(ValueError):
         generate_cvb_splits(cvb_dir, seed=42)
+
+
+def test_default_splits_dir_points_to_data_splits() -> None:
+    import data.splits as splits_module
+
+    expected = Path(splits_module.__file__).resolve().parent / "splits"
+    assert DEFAULT_SPLITS_DIR == expected
+
+
+def test_save_splits_writes_lf_utf8_no_bom_sorted_csvs_and_metadata(tmp_path: Path) -> None:
+    fbsi_dir, fbsi_total = _create_synthetic_fbsi(tmp_path)
+    cvb_dir, cvb_total = _create_synthetic_cvb(tmp_path)
+    fbsi_splits = generate_fbsi_splits(fbsi_dir, seed=42)
+    cvb_splits = generate_cvb_splits(cvb_dir, seed=42)
+
+    # Desordena propositalmente para confirmar que save_splits garante ordenação determinística
+    unsorted_fbsi = {k: v.iloc[::-1].reset_index(drop=True) for k, v in fbsi_splits.items()}
+    unsorted_cvb = {k: v.iloc[::-1].reset_index(drop=True) for k, v in cvb_splits.items()}
+
+    out_dir = tmp_path / "saved_splits"
+    metadata = save_splits(unsorted_fbsi, unsorted_cvb, output_dir=out_dir, seed=42)
+
+    expected_files = {
+        "fbsi_train.csv",
+        "fbsi_val.csv",
+        "fbsi_test.csv",
+        "cvb_train.csv",
+        "cvb_val.csv",
+        "cvb_test.csv",
+        "splits_metadata.json",
+    }
+    assert {p.name for p in out_dir.iterdir()} == expected_files
+
+    for filename in expected_files:
+        raw = (out_dir / filename).read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"BOM encontrado em {filename}"
+        assert b"\r\n" not in raw, f"CRLF encontrado em {filename}"
+        assert raw.endswith(b"\n"), f"Sem newline final em {filename}"
+        raw.decode("utf-8")
+
+    meta_path = out_dir / "splits_metadata.json"
+    meta_on_disk = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert metadata == meta_on_disk
+    assert meta_on_disk["seed"] == 42
+    assert meta_on_disk["target_ratios"] == {"train": 0.70, "val": 0.15, "test": 0.15}
+
+    forbidden_timestamp_keys = {"timestamp", "created_at", "generated_at", "date", "datetime"}
+    assert forbidden_timestamp_keys.isdisjoint(meta_on_disk.keys())
+
+    fbsi_meta = meta_on_disk["datasets"]["fbsi"]
+    assert fbsi_meta["total"] == fbsi_total
+    assert fbsi_meta["stratify_by"] == "score"
+    for split_name in VALID_SPLITS:
+        split_info = fbsi_meta["splits"][split_name]
+        csv_name = f"fbsi_{split_name}.csv"
+        csv_path = out_dir / csv_name
+        assert split_info["file"] == csv_name
+        assert split_info["count"] == len(fbsi_splits[split_name])
+        assert split_info["sha256"] == hashlib.sha256(csv_path.read_bytes()).hexdigest()
+        expected_class_counts = {
+            str(score): int(cnt)
+            for score, cnt in fbsi_splits[split_name]["score"].value_counts().items()
+        }
+        assert split_info["class_counts"] == expected_class_counts
+        saved_df = pd.read_csv(csv_path, dtype={"name_id": str})
+        assert list(saved_df.columns) == list(FBSI_COLUMNS)
+        assert saved_df["name_id"].is_monotonic_increasing
+
+    cvb_meta = meta_on_disk["datasets"]["cvb"]
+    assert cvb_meta["total"] == cvb_total
+    assert cvb_meta["stratify_by"] == "beh_code"
+    for split_name in VALID_SPLITS:
+        split_info = cvb_meta["splits"][split_name]
+        csv_name = f"cvb_{split_name}.csv"
+        csv_path = out_dir / csv_name
+        assert split_info["file"] == csv_name
+        assert split_info["count"] == len(cvb_splits[split_name])
+        assert split_info["sha256"] == hashlib.sha256(csv_path.read_bytes()).hexdigest()
+        expected_class_counts = {
+            str(beh): int(cnt)
+            for beh, cnt in cvb_splits[split_name]["beh_code"].value_counts().items()
+        }
+        assert split_info["class_counts"] == expected_class_counts
+        saved_df = pd.read_csv(csv_path, dtype={"clip_id": str})
+        assert list(saved_df.columns) == list(CVB_COLUMNS)
+        assert saved_df["clip_id"].is_monotonic_increasing
+
+
+def test_save_splits_invalid_split_keys_raises_value_error(tmp_path: Path) -> None:
+    fbsi_dir, _ = _create_synthetic_fbsi(tmp_path)
+    cvb_dir, _ = _create_synthetic_cvb(tmp_path)
+    fbsi_splits = generate_fbsi_splits(fbsi_dir, seed=42)
+    cvb_splits = generate_cvb_splits(cvb_dir, seed=42)
+
+    missing_key_fbsi = {"train": fbsi_splits["train"], "val": fbsi_splits["val"]}
+    with pytest.raises(ValueError):
+        save_splits(missing_key_fbsi, cvb_splits, output_dir=tmp_path / "out1", seed=42)
+
+    extra_key_cvb = {**cvb_splits, "dev": cvb_splits["val"]}
+    with pytest.raises(ValueError):
+        save_splits(fbsi_splits, extra_key_cvb, output_dir=tmp_path / "out2", seed=42)
+
+
+def test_save_splits_rerun_is_byte_identical(tmp_path: Path) -> None:
+    fbsi_dir, _ = _create_synthetic_fbsi(tmp_path)
+    cvb_dir, _ = _create_synthetic_cvb(tmp_path)
+    fbsi_splits = generate_fbsi_splits(fbsi_dir, seed=42)
+    cvb_splits = generate_cvb_splits(cvb_dir, seed=42)
+
+    out_a = tmp_path / "out_a"
+    out_b = tmp_path / "out_b"
+    save_splits(fbsi_splits, cvb_splits, output_dir=out_a, seed=42)
+    save_splits(fbsi_splits, cvb_splits, output_dir=out_b, seed=42)
+
+    for filename in (
+        "fbsi_train.csv",
+        "fbsi_val.csv",
+        "fbsi_test.csv",
+        "cvb_train.csv",
+        "cvb_val.csv",
+        "cvb_test.csv",
+        "splits_metadata.json",
+    ):
+        assert (out_a / filename).read_bytes() == (out_b / filename).read_bytes()
+
+
+def test_load_fbsi_and_cvb_split_roundtrip_and_dtypes(tmp_path: Path) -> None:
+    fbsi_dir, _ = _create_synthetic_fbsi(tmp_path)
+    cvb_dir, _ = _create_synthetic_cvb(tmp_path)
+    fbsi_splits = generate_fbsi_splits(fbsi_dir, seed=42)
+    cvb_splits = generate_cvb_splits(cvb_dir, seed=42)
+
+    out_dir = tmp_path / "splits"
+    save_splits(fbsi_splits, cvb_splits, output_dir=out_dir, seed=42)
+
+    for split_name in VALID_SPLITS:
+        loaded_fbsi = load_fbsi_split(split_name, splits_dir=out_dir)
+        assert list(loaded_fbsi.columns) == list(FBSI_COLUMNS)
+        assert pd.api.types.is_float_dtype(loaded_fbsi["score"])
+        assert pd.api.types.is_integer_dtype(loaded_fbsi["farm"])
+        for col in ("name_id", "image_path", "adjustment", "split"):
+            assert all(isinstance(v, str) for v in loaded_fbsi[col])
+        pd.testing.assert_frame_equal(loaded_fbsi, fbsi_splits[split_name])
+
+        loaded_cvb = load_cvb_split(split_name, splits_dir=out_dir)
+        assert list(loaded_cvb.columns) == list(CVB_COLUMNS)
+        assert pd.api.types.is_integer_dtype(loaded_cvb["num_frames"])
+        for col in ("clip_id", "beh_code", "dominant_behavior", "recording_prefix", "split"):
+            assert all(isinstance(v, str) for v in loaded_cvb[col])
+        pd.testing.assert_frame_equal(loaded_cvb, cvb_splits[split_name])
+
+
+@pytest.mark.parametrize("bad_split", ["dev", "all", "", "TRAIN"])
+def test_load_splits_invalid_split_name_raises_value_error(tmp_path: Path, bad_split: str) -> None:
+    with pytest.raises(ValueError):
+        load_fbsi_split(bad_split, splits_dir=tmp_path)
+    with pytest.raises(ValueError):
+        load_cvb_split(bad_split, splits_dir=tmp_path)
+
+
+def test_load_splits_missing_file_raises_file_not_found(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "missing_splits"
+    empty_dir.mkdir()
+
+    with pytest.raises(FileNotFoundError):
+        load_fbsi_split("train", splits_dir=empty_dir)
+    with pytest.raises(FileNotFoundError):
+        load_cvb_split("test", splits_dir=empty_dir)
+
+
+def test_cli_main_generates_byte_identical_outputs(tmp_path: Path) -> None:
+    fbsi_dir, _ = _create_synthetic_fbsi(tmp_path)
+    cvb_dir, _ = _create_synthetic_cvb(tmp_path)
+    out_a = tmp_path / "cli_a"
+    out_b = tmp_path / "cli_b"
+
+    rc_a = main(
+        [
+            "--fbsi-dir",
+            str(fbsi_dir),
+            "--cvb-dir",
+            str(cvb_dir),
+            "--output-dir",
+            str(out_a),
+            "--seed",
+            "42",
+        ]
+    )
+    rc_b = main(
+        [
+            "--fbsi-dir",
+            str(fbsi_dir),
+            "--cvb-dir",
+            str(cvb_dir),
+            "--output-dir",
+            str(out_b),
+            "--seed",
+            "42",
+        ]
+    )
+
+    assert rc_a == 0
+    assert rc_b == 0
+
+    for filename in (
+        "fbsi_train.csv",
+        "fbsi_val.csv",
+        "fbsi_test.csv",
+        "cvb_train.csv",
+        "cvb_val.csv",
+        "cvb_test.csv",
+        "splits_metadata.json",
+    ):
+        assert (out_a / filename).is_file()
+        assert (out_a / filename).read_bytes() == (out_b / filename).read_bytes()
