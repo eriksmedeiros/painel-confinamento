@@ -1,5 +1,7 @@
 import hashlib
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pandas as pd
@@ -750,7 +752,10 @@ def test_validate_fbsi_splits_accepts_valid_and_generated_splits(tmp_path: Path)
     validate_fbsi_splits(generated, expected_total=total)
 
 
-@pytest.mark.parametrize(("source_split", "target_split"), [("train", "test"), ("val", "test")])
+@pytest.mark.parametrize(
+    ("source_split", "target_split"),
+    [("train", "val"), ("train", "test"), ("val", "test")],
+)
 def test_validate_fbsi_splits_detects_name_id_overlap(
     source_split: str,
     target_split: str,
@@ -864,7 +869,10 @@ def test_validate_cvb_splits_accepts_valid_and_generated_splits(tmp_path: Path) 
     validate_cvb_splits(generated, expected_total=total)
 
 
-@pytest.mark.parametrize(("source_split", "target_split"), [("train", "test"), ("val", "test")])
+@pytest.mark.parametrize(
+    ("source_split", "target_split"),
+    [("train", "val"), ("train", "test"), ("val", "test")],
+)
 def test_validate_cvb_splits_detects_clip_id_overlap(
     source_split: str,
     target_split: str,
@@ -971,3 +979,132 @@ def test_cli_main_validates_before_saving(
         )
 
     assert not out_dir.exists()
+
+
+def test_cli_subprocess_smoke_on_synthetic_fixtures(tmp_path: Path) -> None:
+    fbsi_dir, fbsi_total = _create_synthetic_fbsi(tmp_path)
+    cvb_dir, cvb_total = _create_synthetic_cvb(tmp_path)
+    out_dir = tmp_path / "subprocess_splits"
+    repo_root = Path(__file__).resolve().parent.parent
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "data.splits",
+            "--fbsi-dir",
+            str(fbsi_dir),
+            "--cvb-dir",
+            str(cvb_dir),
+            "--output-dir",
+            str(out_dir),
+            "--seed",
+            "42",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, f"stderr={result.stderr}\nstdout={result.stdout}"
+
+    expected_files = (
+        "fbsi_train.csv",
+        "fbsi_val.csv",
+        "fbsi_test.csv",
+        "cvb_train.csv",
+        "cvb_val.csv",
+        "cvb_test.csv",
+        "splits_metadata.json",
+    )
+    for filename in expected_files:
+        assert (out_dir / filename).is_file()
+
+    fbsi_splits = {split: load_fbsi_split(split, splits_dir=out_dir) for split in VALID_SPLITS}
+    cvb_splits = {split: load_cvb_split(split, splits_dir=out_dir) for split in VALID_SPLITS}
+    validate_fbsi_splits(fbsi_splits, expected_total=fbsi_total)
+    validate_cvb_splits(cvb_splits, expected_total=cvb_total)
+
+    meta = json.loads((out_dir / "splits_metadata.json").read_text(encoding="utf-8"))
+    assert meta["seed"] == 42
+    assert meta["datasets"]["fbsi"]["total"] == fbsi_total
+    assert meta["datasets"]["cvb"]["total"] == cvb_total
+
+
+def test_versioned_fbsi_splits_valid_and_stratified() -> None:
+    fbsi_splits = {split: load_fbsi_split(split) for split in VALID_SPLITS}
+    validate_fbsi_splits(fbsi_splits, expected_total=1511)
+
+    global_counts = (
+        pd.concat(fbsi_splits.values(), ignore_index=True)["score"].value_counts().to_dict()
+    )
+    total = sum(len(df) for df in fbsi_splits.values())
+    assert total == 1511
+
+    for split_name in VALID_SPLITS:
+        split_df = fbsi_splits[split_name]
+        assert set(split_df["score"].unique()) == set(FBSI_EXPECTED_SCORES)
+        for rel_path in split_df["image_path"]:
+            assert "\\" not in rel_path
+            assert not Path(rel_path).is_absolute()
+            assert rel_path.startswith("dataset/")
+
+    for split_name in ("val", "test"):
+        split_df = fbsi_splits[split_name]
+        split_counts = split_df["score"].value_counts().to_dict()
+        for score in FBSI_EXPECTED_SCORES:
+            expected = (global_counts[score] / total) * len(split_df)
+            assert abs(split_counts.get(score, 0) - expected) <= 1.0 + 1e-9
+
+
+def test_versioned_cvb_splits_valid_and_all_strata_present() -> None:
+    expected_beh_codes = [f"beh{i}" for i in range(1, 10)]
+    cvb_splits = {split: load_cvb_split(split) for split in VALID_SPLITS}
+    validate_cvb_splits(
+        cvb_splits,
+        expected_total=502,
+        expected_beh_codes=expected_beh_codes,
+    )
+
+    for split_name in VALID_SPLITS:
+        assert set(cvb_splits[split_name]["beh_code"].unique()) == set(expected_beh_codes)
+
+
+def test_versioned_splits_metadata_and_file_encoding() -> None:
+    versioned_files = (
+        "fbsi_train.csv",
+        "fbsi_val.csv",
+        "fbsi_test.csv",
+        "cvb_train.csv",
+        "cvb_val.csv",
+        "cvb_test.csv",
+        "splits_metadata.json",
+    )
+
+    for filename in versioned_files:
+        file_path = DEFAULT_SPLITS_DIR / filename
+        assert file_path.is_file(), f"Arquivo versionado ausente: {file_path}"
+        raw = file_path.read_bytes()
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"BOM encontrado em {filename}"
+        assert b"\r\n" not in raw, f"CRLF encontrado em {filename}"
+        assert raw.endswith(b"\n"), f"Sem newline final em {filename}"
+        raw.decode("utf-8")
+
+    meta_path = DEFAULT_SPLITS_DIR / "splits_metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["seed"] == 42
+    assert meta["datasets"]["fbsi"]["total"] == 1511
+    assert meta["datasets"]["cvb"]["total"] == 502
+
+    for dataset_name in ("fbsi", "cvb"):
+        splits_meta = meta["datasets"][dataset_name]["splits"]
+        assert set(splits_meta.keys()) == set(VALID_SPLITS)
+        for split_name in VALID_SPLITS:
+            split_info = splits_meta[split_name]
+            expected_csv_name = f"{dataset_name}_{split_name}.csv"
+            assert split_info["file"] == expected_csv_name
+            csv_bytes = (DEFAULT_SPLITS_DIR / expected_csv_name).read_bytes()
+            actual_sha256 = hashlib.sha256(csv_bytes).hexdigest()
+            assert split_info["sha256"] == actual_sha256
