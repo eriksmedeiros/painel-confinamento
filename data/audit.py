@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -436,3 +437,601 @@ def audit_cvb(cvb_dir: Path | str) -> dict[str, Any]:
             "frame_count_mismatches": frame_count_mismatches,
         },
     }
+
+
+def _format_pct_str(part: int, total: int) -> str:
+    return f"{(part / total) * 100.0:.2f}%" if total > 0 else "0.00%"
+
+
+def _format_code_list(items: list[Any], empty_label: str = "Nenhum") -> str:
+    if not items:
+        return empty_label
+    return ", ".join(f"`{item}`" for item in items)
+
+
+def _format_md_table(headers: list[str], rows: list[list[str]]) -> list[str]:
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join(row) + " |")
+    return lines
+
+
+def _format_key_count_map(counts: dict[Any, int], empty_label: str = "Nenhum") -> str:
+    if not counts:
+        return empty_label
+    items = sorted(counts.items(), key=lambda item: str(item[0]))
+    return ", ".join(f"`{key}`: {val}" for key, val in items)
+
+
+def _render_executive_summary(
+    fbsi_audit: dict[str, Any],
+    cvb_audit: dict[str, Any],
+    resolved_fbsi_license: str,
+) -> list[str]:
+    farms = sorted(fbsi_audit.get("farms", []), key=lambda f: int(f))
+    has_farm = bool(fbsi_audit.get("has_farm_metadata"))
+    has_date = bool(fbsi_audit.get("has_date_metadata"))
+    farm_text = (
+        f"`farm` presente ({len(farms)} fazendas: {_format_code_list(farms)})"
+        if has_farm
+        else "`farm` ausente"
+    )
+    date_text = "data/timestamp presente" if has_date else "data/timestamp ausente"
+
+    total_ann = int(cvb_audit.get("total_annotations", 0))
+    track_cov = cvb_audit.get("track_id_coverage", {})
+    animal_cov = cvb_audit.get("animal_id_coverage", {})
+    track_pct = float(track_cov.get("pct", 0.0))
+    known_pct = float(animal_cov.get("known_pct", 0.0))
+    unknown_pct = float(animal_cov.get("unknown_pct", 0.0))
+    missing_id_pct = _pct(int(animal_cov.get("missing", 0)), total_ann)
+
+    coco_schema = cvb_audit.get("coco_schema", {})
+    bbox_fmt = str(coco_schema.get("bbox_format", "pixels [x, y, w, h]"))
+    bbox_max = coco_schema.get("bbox_max_value")
+    bbox_max_str = f"{bbox_max:g}" if isinstance(bbox_max, (int, float)) else "N/A"
+
+    frames_info = cvb_audit.get("frames_per_clip", {})
+    beh_ann_keys = sorted(cvb_audit.get("behavior_annotation_counts", {}).keys())
+    beh_codes = sorted(cvb_audit.get("beh_code_distribution", {}).keys())
+    prefixes = cvb_audit.get("recording_prefixes", {})
+
+    rows = [
+        [
+            "Metadados de fazenda e data no FBSI",
+            f"{farm_text}; {date_text}.",
+            (
+                "Split 70/15/15 estratificado por escore SDSU sem agrupamento "
+                "por fazenda (`ADR-0001`)."
+            ),
+        ],
+        [
+            "Licença do FBSI (`RNF07`)",
+            resolved_fbsi_license,
+            "Registrar termos e atribuição exigidos pela fonte Mendeley (`RNF07`).",
+        ],
+        [
+            "IDs persistentes por animal no CVB",
+            (
+                f"`attributes.track_id` presente em {track_pct:.2f}% das caixas; "
+                f"`attributes.id` conhecido em {known_pct:.2f}%, "
+                f'`"unknown"` em {unknown_pct:.2f}% e ausente em {missing_id_pct:.2f}%.'
+            ),
+            "Rastreamento intra-clipe garantido via `track_id`; reidentificação global limitada.",
+        ],
+        [
+            "Formato das caixas no CVB",
+            f"COCO em `{bbox_fmt}` (valor máximo observado: {bbox_max_str}).",
+            "Converter para YOLO normalizado `[cx, cy, w, h]` no pré-processamento.",
+        ],
+        [
+            "Comportamentos e estrutura de clipes do CVB",
+            (
+                f"{cvb_audit.get('annotation_clip_count', 0)} clipes "
+                f"({frames_info.get('min', 0)}–{frames_info.get('max', 0)} quadros/clipe), "
+                f"{len(beh_ann_keys)} comportamentos anotados, "
+                f"{len(beh_codes)} códigos `beh_code` e "
+                f"{prefixes.get('total_distinct', 0)} prefixos `recording_prefix`."
+            ),
+            "Split 70/15/15 estrito por `clip_id` estratificado por `beh_code` (`ADR-0002`).",
+        ],
+        [
+            "Licença do CVB (`RNF07`)",
+            str(cvb_audit.get("license", CVB_LICENSE)),
+            "Uso estritamente não comercial, atribuição obrigatória e ShareAlike (`RNF07`).",
+        ],
+    ]
+
+    lines = [
+        "## Resumo Executivo — Questões em Aberto (PRD / Issue #3)",
+        "",
+        *_format_md_table(
+            ["Questão em Aberto (PRD / Issue #3)", "Evidência Auditada", "Implicação / Referência"],
+            rows,
+        ),
+    ]
+    return lines
+
+
+def _render_fbsi_section(fbsi_audit: dict[str, Any]) -> list[str]:
+    total_rows = int(fbsi_audit.get("total_rows", 0))
+    integrity = fbsi_audit.get("integrity", {})
+    integrity_ok = bool(integrity.get("ok"))
+    integrity_label = "Íntegro (OK)" if integrity_ok else "Divergências detectadas"
+
+    summary_rows = [
+        ["Total de linhas (`annotations.csv`)", str(total_rows)],
+        ["`name_id` únicos", str(fbsi_audit.get("unique_name_ids", 0))],
+        ["Total de imagens (`dataset/`)", str(fbsi_audit.get("total_images", 0))],
+        ["Total de XMLs (`xml/`)", str(fbsi_audit.get("total_xmls", 0))],
+        [
+            "Correspondência 1:1 (CSV ↔ imagens)",
+            "Sim" if fbsi_audit.get("one_to_one_images") else "Não",
+        ],
+        [
+            "Correspondência 1:1 (CSV ↔ XMLs)",
+            "Sim" if fbsi_audit.get("one_to_one_xmls") else "Não",
+        ],
+        ["Pastas de escore em `dataset/`", _format_code_list(fbsi_audit.get("image_folders", []))],
+        ["Colunas do CSV", _format_code_list(fbsi_audit.get("columns", []))],
+        ["Tags extras nos XMLs", _format_code_list(fbsi_audit.get("xml_extra_tags", []))],
+        [
+            "Metadado `farm` / metadado de data",
+            (
+                f"farm={'Sim' if fbsi_audit.get('has_farm_metadata') else 'Não'}, "
+                f"data={'Sim' if fbsi_audit.get('has_date_metadata') else 'Não'}"
+            ),
+        ],
+        ["Status de integridade", integrity_label],
+    ]
+
+    lines = [
+        "## 1. Dataset FBSI (Módulo A — Leitura de Cocho)",
+        "",
+        "### Resumo Geral e Integridade",
+        "",
+        *_format_md_table(["Métrica", "Valor"], summary_rows),
+    ]
+
+    dup_ids = fbsi_audit.get("duplicate_name_ids", [])
+    div_fields = [
+        ("`name_id` duplicados no CSV", dup_ids),
+        ("Imagens ausentes", integrity.get("missing_images", [])),
+        ("Imagens órfãs/extras", integrity.get("extra_images", [])),
+        ("Stems de imagem duplicados", integrity.get("duplicate_image_stems", [])),
+        ("XMLs ausentes", integrity.get("missing_xmls", [])),
+        ("XMLs órfãos/extras", integrity.get("extra_xmls", [])),
+        ("Stems XML duplicados", integrity.get("duplicate_xml_stems", [])),
+    ]
+    non_empty_divs = [(label, vals) for label, vals in div_fields if vals]
+    if non_empty_divs:
+        lines.extend(["", "#### Divergências de Integridade Detectadas (FBSI)", ""])
+        for label, vals in non_empty_divs:
+            lines.append(f"- **{label}:** {_format_code_list(vals)}")
+
+    raw_score_dist = fbsi_audit.get("score_distribution", {})
+    score_keys = sorted(
+        {float(k) for k in raw_score_dist} | set(SDSU_SCORES),
+    )
+    score_rows = []
+    for score in score_keys:
+        cnt = int(raw_score_dist.get(score, raw_score_dist.get(str(score), 0)))
+        score_rows.append([f"`{score}`", str(cnt), _format_pct_str(cnt, total_rows)])
+
+    lines.extend(
+        [
+            "",
+            "### Distribuição dos Escores SDSU",
+            "",
+            *_format_md_table(["Escore SDSU", "Contagem", "Percentual"], score_rows),
+        ]
+    )
+
+    farm_counts_raw = fbsi_audit.get("farm_counts", {})
+    farm_x_score_raw = fbsi_audit.get("farm_x_score", {})
+    farms = sorted(
+        {int(f) for f in fbsi_audit.get("farms", [])} | {int(f) for f in farm_counts_raw}
+    )
+    farm_headers = ["Fazenda (`farm`)", "Total", "%"] + [f"`{s}`" for s in score_keys]
+    farm_rows: list[list[str]] = []
+    for farm in farms:
+        f_total = int(farm_counts_raw.get(farm, farm_counts_raw.get(str(farm), 0)))
+        f_scores = farm_x_score_raw.get(farm, farm_x_score_raw.get(str(farm), {}))
+        row = [f"`{farm}`", str(f_total), _format_pct_str(f_total, total_rows)]
+        for score in score_keys:
+            s_cnt = int(f_scores.get(score, f_scores.get(str(score), 0)))
+            row.append(str(s_cnt))
+        farm_rows.append(row)
+
+    lines.extend(
+        [
+            "",
+            "### Distribuição por Fazenda e Tabela Cruzada (`farm x score`)",
+            "",
+            *_format_md_table(farm_headers, farm_rows),
+        ]
+    )
+
+    score_x_adj_raw = fbsi_audit.get("score_x_adjustment", {})
+    adj_labels = sorted(
+        {
+            str(adj)
+            for adj_map in score_x_adj_raw.values()
+            if isinstance(adj_map, dict)
+            for adj in adj_map
+        }
+    )
+    adj_headers = ["Escore SDSU"] + [f"`{adj}`" for adj in adj_labels] + ["Total"]
+    adj_rows: list[list[str]] = []
+    for score in score_keys:
+        adj_map = score_x_adj_raw.get(score, score_x_adj_raw.get(str(score), {}))
+        row_total = sum(int(v) for v in adj_map.values())
+        row = [f"`{score}`"]
+        for adj in adj_labels:
+            row.append(str(int(adj_map.get(adj, 0))))
+        row.append(str(row_total))
+        adj_rows.append(row)
+
+    lines.extend(
+        [
+            "",
+            "### Tabela Cruzada (`score x adjustment`) e Divergência com US04 (`RF02`)",
+            "",
+            *_format_md_table(adj_headers, adj_rows),
+            "",
+            (
+                "> **Nota — Divergência com US04 (`RF02`):** No `annotations.csv` original do FBSI "
+                "observa-se `0.5` -> `increase` e `1.0` -> `maintenance` (além de `0.0` -> "
+                "`increase` e `2.0..4.0` -> `decrease`), enquanto a regra atual da US04 (`RF02`) "
+                "prevê `0.0` -> `aumentar`, `0.5` -> `manter` e `1.0..4.0` -> `reduzir`. "
+                "Essa divergência permanece registrada para decisão consciente no E02."
+            ),
+            "",
+            (
+                "> **Nota — Limitação Metodológica (`ADR-0001` / `RNF06`):** Devido à ausência de "
+                "metadado temporal e ao forte desbalanceamento entre fazendas, os splits 70/15/15 "
+                "são estratificados por escore SDSU sem agrupamento por `farm`. Imagens de uma "
+                "mesma fazenda podem ocorrer em `train`, `val` e `test`, exigindo análise de erro "
+                "por fazenda no E02 e declaração explícita no painel e no relatório acadêmico."
+            ),
+        ]
+    )
+
+    return lines
+
+
+def _render_cvb_section(cvb_audit: dict[str, Any]) -> list[str]:
+    integrity = cvb_audit.get("integrity", {})
+    integrity_ok = bool(integrity.get("ok"))
+    integrity_label = "Íntegro (OK)" if integrity_ok else "Inconsistências detectadas"
+
+    frames_info = cvb_audit.get("frames_per_clip", {})
+    frames_dist = frames_info.get("distribution", {})
+    frames_dist_str = ", ".join(
+        f"{k} quadros: {v} clipes"
+        for k, v in sorted(frames_dist.items(), key=lambda item: int(item[0]))
+    )
+    if not frames_dist_str:
+        frames_dist_str = "N/A"
+
+    ava_dir = cvb_audit.get("ava_format_dir", {})
+    ava_status = (
+        f"Presente ({_format_code_list(ava_dir.get('files', []))})"
+        if ava_dir.get("exists")
+        else "Ausente"
+    )
+
+    summary_rows = [
+        ["Clipes em `annotations/`", str(cvb_audit.get("annotation_clip_count", 0))],
+        ["Clipes em `raw_frames/`", str(cvb_audit.get("raw_frame_clip_count", 0))],
+        ["Clipes com JSON válido", str(cvb_audit.get("valid_json_clip_count", 0))],
+        [
+            "Correspondência `annotations/` ↔ `raw_frames/`",
+            "Sim" if cvb_audit.get("clips_matched") else "Não",
+        ],
+        ["Total de quadros anotados (JSON)", str(cvb_audit.get("total_frames_annotated", 0))],
+        ["Total de arquivos em `raw_frames/`", str(cvb_audit.get("total_raw_frame_files", 0))],
+        [
+            "Quadros por clipe (mín–máx)",
+            f"{frames_info.get('min', 0)}–{frames_info.get('max', 0)} ({frames_dist_str})",
+        ],
+        ["Resoluções observadas", _format_key_count_map(cvb_audit.get("resolutions", {}))],
+        ["Diretório `cvb_in_ava_format/`", ava_status],
+        ["Status de integridade", integrity_label],
+    ]
+
+    lines = [
+        "## 2. Dataset CVB (Módulo B — Comportamento Bovino)",
+        "",
+        "### Resumo Geral e Integridade",
+        "",
+        *_format_md_table(["Métrica", "Valor"], summary_rows),
+    ]
+
+    mismatches = integrity.get("frame_count_mismatches", [])
+    mismatch_labels = [
+        f"{m['clip_id']} (json={m['json_frames']}, raw={m['raw_frames']})"
+        for m in sorted(mismatches, key=lambda item: str(item.get("clip_id", "")))
+    ]
+    cvb_divs = [
+        ("Clipes sem JSON", integrity.get("missing_json_clips", [])),
+        ("Clipes com JSON inválido", integrity.get("invalid_json_clips", [])),
+        ("Clipes ausentes em `raw_frames/`", integrity.get("missing_raw_frame_clips", [])),
+        ("Clipes extras em `raw_frames/`", integrity.get("extra_raw_frame_clips", [])),
+        ("Divergências de contagem de quadros", mismatch_labels),
+    ]
+    non_empty_cvb_divs = [(label, vals) for label, vals in cvb_divs if vals]
+    if non_empty_cvb_divs:
+        lines.extend(["", "#### Inconsistências de Integridade Detectadas (CVB)", ""])
+        for label, vals in non_empty_cvb_divs:
+            lines.append(f"- **{label}:** {_format_code_list(vals)}")
+
+    coco = cvb_audit.get("coco_schema", {})
+    bbox_max = coco.get("bbox_max_value")
+    bbox_max_str = f"{bbox_max:g}" if isinstance(bbox_max, (int, float)) else "N/A"
+    coco_rows = [
+        ["Chaves de topo", _format_code_list(coco.get("top_level_keys", []))],
+        ["Categorias", _format_code_list(coco.get("categories", []))],
+        ["Formato das caixas (`bbox`)", f"`{coco.get('bbox_format', 'pixels [x, y, w, h]')}`"],
+        [
+            "Normalização detectada (`<= 1.0`)",
+            "Sim" if coco.get("bbox_normalized_detected") else f"Não (máximo={bbox_max_str})",
+        ],
+        [
+            "Atributos das anotações (`attributes`)",
+            _format_code_list(coco.get("annotation_attribute_keys", [])),
+        ],
+    ]
+
+    total_ann = int(cvb_audit.get("total_annotations", 0))
+    track_cov = cvb_audit.get("track_id_coverage", {})
+    animal_cov = cvb_audit.get("animal_id_coverage", {})
+    id_rows = [
+        [
+            "`attributes.track_id` presente",
+            str(track_cov.get("present", 0)),
+            f"{float(track_cov.get('pct', 0.0)):.2f}%",
+        ],
+        [
+            "`attributes.track_id` ausente",
+            str(track_cov.get("missing", 0)),
+            _format_pct_str(int(track_cov.get("missing", 0)), total_ann),
+        ],
+        [
+            "`attributes.id` conhecido",
+            str(animal_cov.get("known", 0)),
+            f"{float(animal_cov.get('known_pct', 0.0)):.2f}%",
+        ],
+        [
+            '`attributes.id` = `"unknown"`',
+            str(animal_cov.get("unknown", 0)),
+            f"{float(animal_cov.get('unknown_pct', 0.0)):.2f}%",
+        ],
+        [
+            "`attributes.id` ausente",
+            str(animal_cov.get("missing", 0)),
+            _format_pct_str(int(animal_cov.get("missing", 0)), total_ann),
+        ],
+    ]
+
+    lines.extend(
+        [
+            "",
+            "### Schema COCO",
+            "",
+            *_format_md_table(["Propriedade", "Detalhe"], coco_rows),
+            "",
+            f"### Cobertura de Identificadores (`total_annotations={total_ann}`)",
+            "",
+            *_format_md_table(["Identificador", "Anotações", "Percentual"], id_rows),
+        ]
+    )
+
+    beh_ann = cvb_audit.get("behavior_annotation_counts", {})
+    beh_clips = cvb_audit.get("behavior_clip_counts", {})
+    beh_dom = cvb_audit.get("dominant_behavior_clip_counts", {})
+    all_behaviors = sorted(set(beh_ann) | set(beh_clips) | set(beh_dom))
+    beh_rows = []
+    for beh in all_behaviors:
+        ann_cnt = int(beh_ann.get(beh, 0))
+        clip_cnt = int(beh_clips.get(beh, 0))
+        dom_cnt = int(beh_dom.get(beh, 0))
+        beh_rows.append(
+            [
+                f"`{beh}`",
+                str(ann_cnt),
+                _format_pct_str(ann_cnt, total_ann),
+                str(clip_cnt),
+                str(dom_cnt),
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "### Distribuição de Comportamentos",
+            "",
+            *_format_md_table(
+                [
+                    "Comportamento",
+                    "Anotações",
+                    "% Anotações",
+                    "Clipes com Ocorrência",
+                    "Clipes como Dominante",
+                ],
+                beh_rows,
+            ),
+        ]
+    )
+
+    beh_code_dist = cvb_audit.get("beh_code_distribution", {})
+    total_beh_clips = sum(int(v) for v in beh_code_dist.values())
+    beh_code_rows = [
+        [f"`{code}`", str(cnt), _format_pct_str(int(cnt), total_beh_clips)]
+        for code, cnt in sorted(beh_code_dist.items(), key=lambda item: str(item[0]))
+    ]
+
+    prefixes = cvb_audit.get("recording_prefixes", {})
+    prefix_rows = [
+        ["Prefixos distintos (`recording_prefix`)", str(prefixes.get("total_distinct", 0))],
+        ["Prefixos compartilhados (> 1 clipe)", str(prefixes.get("shared_prefix_count", 0))],
+        ["Clipes em prefixos compartilhados", str(prefixes.get("clips_in_shared_prefixes", 0))],
+        ["Máximo de clipes por prefixo", str(prefixes.get("max_clips_per_prefix", 0))],
+    ]
+
+    lines.extend(
+        [
+            "",
+            "### Distribuição por `beh_code` e Análise de `recording_prefix` (`ADR-0002`)",
+            "",
+            *_format_md_table(["`beh_code`", "Clipes", "Percentual"], beh_code_rows),
+            "",
+            *_format_md_table(["Métrica de `recording_prefix`", "Valor"], prefix_rows),
+            "",
+            (
+                "> **Nota — Estratégia de Split (`ADR-0002`):** A divisão 70/15/15 é feita "
+                "estritamente por `clip_id` (eliminando vazamento intra-clipe) e estratificada por "
+                "`beh_code`, preservando `recording_prefix` e `dominant_behavior` nos arquivos de "
+                "split para rastreabilidade."
+            ),
+        ]
+    )
+
+    return lines
+
+
+def _render_governance_section(
+    fbsi_audit: dict[str, Any],
+    cvb_audit: dict[str, Any],
+    resolved_fbsi_license: str,
+) -> list[str]:
+    cvb_license = str(cvb_audit.get("license", CVB_LICENSE))
+    versioning_policy = (
+        "Dados brutos em `dados/` nunca versionados no Git; versionar apenas metadados e splits."
+    )
+    rows = [
+        [
+            "FBSI",
+            "Mendeley Data (`https://data.mendeley.com/datasets/p9cr67s6jp`)",
+            resolved_fbsi_license,
+            "Atribuição acadêmica e verificação dos termos de uso (`RNF07`).",
+            versioning_policy,
+        ],
+        [
+            "CVB",
+            "Cattle Visual Behavior (`dados/CVB_dataset`)",
+            cvb_license,
+            (
+                "Uso estritamente não comercial, atribuição obrigatória e compartilhamento "
+                "pela mesma licença (`RNF07`)."
+            ),
+            versioning_policy,
+        ],
+    ]
+    return [
+        "## 3. Licenças e Governança de Dados (`RNF07`)",
+        "",
+        *_format_md_table(
+            ["Dataset", "Fonte / URL", "Licença", "Restrições", "Política de Versionamento"],
+            rows,
+        ),
+    ]
+
+
+def render_audit_report(
+    fbsi_audit: dict[str, Any],
+    cvb_audit: dict[str, Any],
+    fbsi_license: str | None = None,
+) -> str:
+    """Renderiza em Markdown determinístico o relatório de auditoria dos datasets FBSI e CVB."""
+    resolved_fbsi_license = (
+        fbsi_license
+        if fbsi_license is not None
+        else str(fbsi_audit.get("license", DEFAULT_FBSI_LICENSE))
+    )
+
+    sections = [
+        [
+            "# Auditoria dos Datasets Locais (FBSI e CVB)",
+            "",
+            (
+                "Relatório determinístico gerado em modo somente leitura a partir de estatísticas "
+                "agregadas e inspeção de schema, sem expor imagens brutas ou caminhos locais."
+            ),
+        ],
+        _render_executive_summary(fbsi_audit, cvb_audit, resolved_fbsi_license),
+        _render_fbsi_section(fbsi_audit),
+        _render_cvb_section(cvb_audit),
+        _render_governance_section(fbsi_audit, cvb_audit, resolved_fbsi_license),
+    ]
+
+    blocks = ["\n".join(section) for section in sections]
+    return "\n\n".join(blocks) + "\n"
+
+
+def write_audit_report(
+    fbsi_dir: Path | str,
+    cvb_dir: Path | str,
+    output_path: Path | str,
+    fbsi_license: str | None = None,
+) -> Path:
+    """Audita FBSI e CVB em modo somente leitura e grava o relatório Markdown em UTF-8 (LF)."""
+    fbsi_audit = audit_fbsi(fbsi_dir)
+    cvb_audit = audit_cvb(cvb_dir)
+    markdown = render_audit_report(fbsi_audit, cvb_audit, fbsi_license=fbsi_license)
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(markdown)
+    return out_path
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Gera relatório determinístico de auditoria dos datasets FBSI e CVB.",
+    )
+    parser.add_argument(
+        "--fbsi-dir",
+        type=Path,
+        default=Path("dados/FBSI_dataset"),
+        help="Diretório raiz do dataset FBSI (padrão: dados/FBSI_dataset).",
+    )
+    parser.add_argument(
+        "--cvb-dir",
+        type=Path,
+        default=Path("dados/CVB_dataset"),
+        help="Diretório raiz do dataset CVB (padrão: dados/CVB_dataset).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("docs/auditoria-dados.md"),
+        help="Caminho do arquivo Markdown de saída (padrão: docs/auditoria-dados.md).",
+    )
+    parser.add_argument(
+        "--fbsi-license",
+        type=str,
+        default=None,
+        help="Sobrescreve a licença exibida para o dataset FBSI.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Ponto de entrada CLI para geração do relatório de auditoria (`python -m data.audit`)."""
+    args = _build_arg_parser().parse_args(argv)
+    write_audit_report(
+        fbsi_dir=args.fbsi_dir,
+        cvb_dir=args.cvb_dir,
+        output_path=args.output,
+        fbsi_license=args.fbsi_license,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

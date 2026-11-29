@@ -6,8 +6,11 @@ import pytest
 from data.audit import (
     audit_cvb,
     audit_fbsi,
+    main,
     parse_cvb_beh_code,
     parse_cvb_recording_prefix,
+    render_audit_report,
+    write_audit_report,
 )
 
 SDSU_SCORES = [0.0, 0.5, 1.0, 2.0, 3.0, 4.0]
@@ -748,3 +751,267 @@ def test_audit_cvb_frame_count_mismatch(tmp_path: Path) -> None:
 def test_audit_cvb_missing_annotations_dir_raises(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         audit_cvb(tmp_path)
+
+
+def _build_valid_cvb(cvb_root: Path) -> None:
+    clip_a = "0001_arm01_gopro1_20200322_100000_beh1_ani1_ins1_cut_1"
+    clip_b = "0001_arm01_gopro1_20200322_100000_beh7_ani2_ins1_cut_2"
+    clip_c = "0002_arm01_gopro2_20200323_110000_beh2_ani1_ins1_cut_1"
+
+    _write_cvb_clip(
+        cvb_root,
+        clip_a,
+        images=_make_coco_images(2, width=1920, height=1080),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[100.0, 200.0, 50.0, 60.0],
+                behavior="grazing",
+                animal_id="cow_1",
+                track_id=0,
+            ),
+            _make_coco_ann(
+                2,
+                2,
+                bbox=[110.0, 210.0, 55.0, 65.0],
+                behavior="grazing",
+                animal_id="unknown",
+                track_id=1,
+            ),
+            _make_coco_ann(
+                3,
+                2,
+                bbox=[300.0, 400.0, 70.0, 80.0],
+                behavior="none",
+                animal_id="cow_2",
+                track_id=2,
+            ),
+        ],
+        raw_frame_count=2,
+    )
+    _write_cvb_clip(
+        cvb_root,
+        clip_b,
+        images=_make_coco_images(3, width=1920, height=1080),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[50.0, 60.0, 40.0, 50.0],
+                behavior="none",
+                animal_id="unknown",
+                track_id=0,
+            ),
+            _make_coco_ann(
+                2,
+                2,
+                bbox=[52.0, 62.0, 40.0, 50.0],
+                behavior="none",
+                animal_id="cow_3",
+                track_id=None,
+            ),
+        ],
+        raw_frame_count=3,
+    )
+    _write_cvb_clip(
+        cvb_root,
+        clip_c,
+        images=_make_coco_images(2, width=1280, height=720),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[10.0, 20.0, 30.0, 40.0],
+                behavior="walking",
+                animal_id=None,
+                track_id=5,
+            ),
+            _make_coco_ann(
+                2,
+                2,
+                bbox=[15.0, 25.0, 35.0, 45.0],
+                behavior="drinking",
+                animal_id="cow_4",
+                track_id=6,
+            ),
+        ],
+        raw_frame_count=2,
+    )
+
+    ava_dir = cvb_root / "cvb_in_ava_format"
+    ava_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ["ava_train_set.csv", "ava_val_set.csv", "behaviour_list.pbtx"]:
+        (ava_dir / fname).write_text("dummy\n", encoding="utf-8")
+
+
+def test_render_audit_report_contains_required_sections_and_determinism(tmp_path: Path) -> None:
+    fbsi_dir = tmp_path / "fbsi"
+    cvb_dir = tmp_path / "cvb"
+    fbsi_dir.mkdir()
+    cvb_dir.mkdir()
+
+    _build_valid_fbsi(fbsi_dir)
+    _build_valid_cvb(cvb_dir)
+
+    fbsi_audit = audit_fbsi(fbsi_dir)
+    cvb_audit = audit_cvb(cvb_dir)
+
+    report = render_audit_report(fbsi_audit, cvb_audit, fbsi_license="CC BY 4.0")
+    report_repeat = render_audit_report(fbsi_audit, cvb_audit, fbsi_license="CC BY 4.0")
+
+    assert report == report_repeat
+    assert report.endswith("\n")
+    assert not report.endswith("\n\n")
+    assert "\r\n" not in report
+    assert str(tmp_path) not in report
+    assert tmp_path.as_posix() not in report
+
+    # Resumo executivo e respostas às questões em aberto (PRD / Issue #3)
+    assert "Issue #3" in report
+    assert "ADR-0001" in report
+    assert "ADR-0002" in report
+    assert "RNF07" in report
+    assert "CC BY 4.0" in report
+    assert "CC BY-NC-SA 4.0" in report
+    assert "pixels [x, y, w, h]" in report
+
+    # Seção FBSI
+    assert "original_name" in report
+    assert "Score 1-2" in report
+    for score_label in ["0.0", "0.5", "1.0", "2.0", "3.0", "4.0"]:
+        assert score_label in report
+    assert "farm x score" in report.lower()
+    assert "score x adjustment" in report.lower()
+    assert "US04" in report
+    assert "RF02" in report
+    assert "0.5 -> increase" in report or "0.5` -> `increase`" in report
+    assert "1.0 -> maintenance" in report or "1.0` -> `maintenance`" in report
+    assert "E02" in report
+    assert "RNF06" in report
+
+    # Seção CVB
+    assert "cvb_in_ava_format" in report
+    assert "1920x1080" in report
+    assert "1280x720" in report
+    assert "attributes.track_id" in report
+    assert "attributes.id" in report
+    assert '"unknown"' in report or "`unknown`" in report
+    assert "85.71" in report  # 6/7 * 100 = 85.7143%
+    assert "57.14" in report  # 4/7 * 100 = 57.1429%
+    assert "28.57" in report  # 2/7 * 100 = 28.5714%
+    for beh in ["drinking", "grazing", "none", "walking"]:
+        assert beh in report
+    for beh_code in ["beh1", "beh2", "beh7"]:
+        assert beh_code in report
+    assert "recording_prefix" in report
+
+    # Seção Licenças e Governança
+    assert "dados/" in report
+
+
+def test_render_audit_report_fallback_fbsi_license(tmp_path: Path) -> None:
+    fbsi_dir = tmp_path / "fbsi"
+    cvb_dir = tmp_path / "cvb"
+    fbsi_dir.mkdir()
+    cvb_dir.mkdir()
+
+    _build_valid_fbsi(fbsi_dir)
+    _build_valid_cvb(cvb_dir)
+
+    fbsi_audit = audit_fbsi(fbsi_dir)
+    cvb_audit = audit_cvb(cvb_dir)
+
+    report = render_audit_report(fbsi_audit, cvb_audit)
+    assert fbsi_audit["license"] in report
+
+
+def test_render_audit_report_displays_integrity_divergences(tmp_path: Path) -> None:
+    fbsi_dir = tmp_path / "fbsi"
+    cvb_dir = tmp_path / "cvb"
+    fbsi_dir.mkdir()
+    cvb_dir.mkdir()
+
+    rows = [
+        {
+            "name_id": "item_1",
+            "farm": "0",
+            "diet_composition": "corn",
+            "feed_bunk_background": "concrete",
+            "feed_bunk_format": "U",
+            "adjustment": "increase",
+            "score": "0",
+        }
+    ]
+    _write_csv(fbsi_dir / "annotations.csv", rows)
+
+    clip = "0001_arm01_gopro1_20200322_100000_beh1_ani1_ins1_cut_1"
+    _write_cvb_clip(
+        cvb_dir,
+        clip,
+        images=_make_coco_images(2),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[10.0, 20.0, 30.0, 40.0],
+                behavior="grazing",
+                animal_id="cow_1",
+                track_id=0,
+            )
+        ],
+        raw_frame_count=1,
+    )
+
+    fbsi_audit = audit_fbsi(fbsi_dir)
+    cvb_audit = audit_cvb(cvb_dir)
+
+    report = render_audit_report(fbsi_audit, cvb_audit)
+    assert "item_1" in report
+    assert clip in report
+
+
+def test_write_audit_report_and_cli_main(tmp_path: Path) -> None:
+    fbsi_dir = tmp_path / "fbsi"
+    cvb_dir = tmp_path / "cvb"
+    fbsi_dir.mkdir()
+    cvb_dir.mkdir()
+
+    _build_valid_fbsi(fbsi_dir)
+    _build_valid_cvb(cvb_dir)
+
+    output_path = tmp_path / "nested" / "docs" / "auditoria-dados.md"
+
+    returned_path = write_audit_report(
+        fbsi_dir=fbsi_dir,
+        cvb_dir=cvb_dir,
+        output_path=output_path,
+        fbsi_license="CC BY 4.0",
+    )
+    assert returned_path == output_path
+    first_bytes = output_path.read_bytes()
+
+    exit_code = main(
+        [
+            "--fbsi-dir",
+            str(fbsi_dir),
+            "--cvb-dir",
+            str(cvb_dir),
+            "--output",
+            str(output_path),
+            "--fbsi-license",
+            "CC BY 4.0",
+        ]
+    )
+    assert exit_code == 0
+
+    second_bytes = output_path.read_bytes()
+    assert first_bytes == second_bytes
+    assert b"\r\n" not in second_bytes
+    assert second_bytes.endswith(b"\n")
+
+    text = second_bytes.decode("utf-8")
+    assert "CC BY 4.0" in text
+    assert "CC BY-NC-SA 4.0" in text
+    assert str(tmp_path) not in text
+    assert tmp_path.as_posix() not in text
