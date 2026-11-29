@@ -25,7 +25,9 @@ CVB_BEH_CODE_PATTERN = re.compile(r"_(beh\d+)_")
 
 def _has_date_indicator(names: list[str] | set[str]) -> bool:
     for name in names:
-        tokens = {tok for tok in re.split(r"[^a-z0-9]+", name.lower()) if tok}
+        normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+        normalized = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", normalized)
+        tokens = {tok for tok in re.split(r"[^a-z0-9]+", normalized.lower()) if tok}
         if tokens & DATE_INDICATORS:
             return True
     return False

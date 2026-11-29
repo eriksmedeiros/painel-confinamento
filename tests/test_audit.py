@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -377,6 +379,51 @@ def test_audit_fbsi_accepts_str_path_and_detects_date_column(tmp_path: Path) -> 
     assert result["integrity"]["ok"] is True
 
 
+def test_audit_fbsi_detects_camelcase_date_column_and_xml_date_tag(tmp_path: Path) -> None:
+    csv_camel_dir = tmp_path / "csv_camel"
+    csv_camel_dir.mkdir()
+    rows = [
+        {
+            "name_id": "item_1",
+            "farm": "0",
+            "diet_composition": "corn",
+            "feed_bunk_background": "concrete",
+            "feed_bunk_format": "U",
+            "adjustment": "increase",
+            "score": "0",
+            "capturedAt": "2026-01-01T10:00:00",
+        }
+    ]
+    _write_csv(csv_camel_dir / "annotations.csv", rows, extra_col="capturedAt")
+    img_path = csv_camel_dir / "dataset" / "Score 0" / "item_1.jpg"
+    img_path.parent.mkdir(parents=True, exist_ok=True)
+    img_path.write_bytes(b"\xff\xd8\xff\xd9")
+    _write_xml(csv_camel_dir / "xml" / "score_0" / "item_1.xml", rows[0])
+
+    result_csv = audit_fbsi(csv_camel_dir)
+    assert result_csv["has_date_metadata"] is True
+
+    xml_date_dir = tmp_path / "xml_date"
+    xml_date_dir.mkdir()
+    _write_csv(xml_date_dir / "annotations.csv", rows)
+    img_path_2 = xml_date_dir / "dataset" / "Score 0" / "item_1.jpg"
+    img_path_2.parent.mkdir(parents=True, exist_ok=True)
+    img_path_2.write_bytes(b"\xff\xd8\xff\xd9")
+    xml_path_2 = xml_date_dir / "xml" / "score_0" / "item_1.xml"
+    xml_path_2.parent.mkdir(parents=True, exist_ok=True)
+    xml_path_2.write_text(
+        "<annotation>\n"
+        "  <name_id>item_1</name_id>\n"
+        "  <createdDate>2026-01-01</createdDate>\n"
+        "</annotation>\n",
+        encoding="utf-8",
+    )
+
+    result_xml = audit_fbsi(xml_date_dir)
+    assert result_xml["has_date_metadata"] is True
+    assert "createdDate" in result_xml["xml_extra_tags"]
+
+
 def _write_cvb_clip(
     cvb_root: Path,
     clip_id: str,
@@ -753,6 +800,147 @@ def test_audit_cvb_missing_annotations_dir_raises(tmp_path: Path) -> None:
         audit_cvb(tmp_path)
 
 
+def test_audit_cvb_detects_normalized_bbox_and_renders_sim(tmp_path: Path) -> None:
+    fbsi_dir = tmp_path / "fbsi"
+    cvb_dir = tmp_path / "cvb"
+    fbsi_dir.mkdir()
+    cvb_dir.mkdir()
+    _build_valid_fbsi(fbsi_dir)
+
+    clip = "0001_arm01_gopro1_20200322_100000_beh1_ani1_ins1_cut_1"
+    _write_cvb_clip(
+        cvb_dir,
+        clip,
+        images=_make_coco_images(1),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[0.1, 0.2, 0.3, 0.4],
+                behavior="grazing",
+                animal_id="cow_1",
+                track_id=0,
+            )
+        ],
+        raw_frame_count=1,
+    )
+
+    cvb_result = audit_cvb(cvb_dir)
+    assert cvb_result["coco_schema"]["bbox_normalized_detected"] is True
+    assert cvb_result["coco_schema"]["bbox_max_value"] == 0.4
+
+    report = render_audit_report(audit_fbsi(fbsi_dir), cvb_result)
+    assert "| Normalização detectada (`<= 1.0`) | Sim |" in report
+
+
+def test_audit_cvb_missing_raw_frames_dir_audits_valid_clips(tmp_path: Path) -> None:
+    clip_a = "0001_arm01_gopro1_20200322_100000_beh1_ani1_ins1_cut_1"
+    clip_b = "0002_arm01_gopro2_20200323_110000_beh2_ani1_ins1_cut_1"
+
+    _write_cvb_clip(
+        tmp_path,
+        clip_a,
+        images=_make_coco_images(2),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[10.0, 20.0, 30.0, 40.0],
+                behavior="grazing",
+                animal_id="cow_1",
+                track_id=0,
+            )
+        ],
+        raw_frame_count=None,
+    )
+    _write_cvb_clip(
+        tmp_path,
+        clip_b,
+        images=_make_coco_images(3),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[15.0, 25.0, 35.0, 45.0],
+                behavior="drinking",
+                animal_id="cow_2",
+                track_id=1,
+            )
+        ],
+        raw_frame_count=None,
+    )
+    assert not (tmp_path / "raw_frames").exists()
+
+    result = audit_cvb(tmp_path)
+
+    assert result["annotation_clip_count"] == 2
+    assert result["raw_frame_clip_count"] == 0
+    assert result["valid_json_clip_count"] == 2
+    assert result["clips_matched"] is False
+    assert result["total_frames_annotated"] == 5
+    assert result["total_raw_frame_files"] == 0
+    assert result["total_annotations"] == 2
+    assert result["behavior_annotation_counts"] == {"drinking": 1, "grazing": 1}
+    assert result["integrity"] == {
+        "ok": False,
+        "missing_json_clips": [],
+        "invalid_json_clips": [],
+        "missing_raw_frame_clips": [clip_a, clip_b],
+        "extra_raw_frame_clips": [],
+        "frame_count_mismatches": [],
+    }
+
+
+def test_audit_cvb_handles_non_dict_json_and_missing_attributes(tmp_path: Path) -> None:
+    clip_list_json = "0001_arm01_gopro1_20200322_100000_beh1_ani1_ins1_cut_1"
+    clip_no_attrs = "0002_arm01_gopro2_20200323_110000_beh2_ani1_ins1_cut_1"
+
+    _write_cvb_clip(
+        tmp_path,
+        clip_list_json,
+        images=[],
+        annotations=[],
+        raw_frame_count=1,
+        write_json=False,
+    )
+    (
+        tmp_path / "annotations" / clip_list_json / "annotations" / "instances_default.json"
+    ).write_text("[]", encoding="utf-8")
+
+    _write_cvb_clip(
+        tmp_path,
+        clip_no_attrs,
+        images=_make_coco_images(1),
+        annotations=[
+            {
+                "id": 1,
+                "image_id": 1,
+                "category_id": 1,
+                "segmentation": [],
+                "area": 100.0,
+                "bbox": [10.0, 20.0, 10.0, 10.0],
+                "iscrowd": 0,
+            }
+        ],
+        raw_frame_count=1,
+    )
+
+    result = audit_cvb(tmp_path)
+
+    assert result["valid_json_clip_count"] == 1
+    assert result["total_annotations"] == 1
+    assert result["track_id_coverage"] == {"present": 0, "missing": 1, "pct": 0.0}
+    assert result["animal_id_coverage"] == {
+        "known": 0,
+        "unknown": 0,
+        "missing": 1,
+        "known_pct": 0.0,
+        "unknown_pct": 0.0,
+    }
+    assert result["integrity"]["ok"] is False
+    assert result["integrity"]["invalid_json_clips"] == [clip_list_json]
+
+
 def _build_valid_cvb(cvb_root: Path) -> None:
     clip_a = "0001_arm01_gopro1_20200322_100000_beh1_ani1_ins1_cut_1"
     clip_b = "0001_arm01_gopro1_20200322_100000_beh7_ani2_ins1_cut_2"
@@ -1011,6 +1199,50 @@ def test_write_audit_report_and_cli_main(tmp_path: Path) -> None:
     assert second_bytes.endswith(b"\n")
 
     text = second_bytes.decode("utf-8")
+    assert "CC BY 4.0" in text
+    assert "CC BY-NC-SA 4.0" in text
+    assert str(tmp_path) not in text
+    assert tmp_path.as_posix() not in text
+
+
+def test_cli_subprocess_smoke_on_tmp_path(tmp_path: Path) -> None:
+    fbsi_dir = tmp_path / "fbsi"
+    cvb_dir = tmp_path / "cvb"
+    fbsi_dir.mkdir()
+    cvb_dir.mkdir()
+
+    _build_valid_fbsi(fbsi_dir)
+    _build_valid_cvb(cvb_dir)
+
+    output_path = tmp_path / "out" / "auditoria-dados.md"
+    repo_root = Path(__file__).resolve().parent.parent
+    cmd = [
+        sys.executable,
+        "-m",
+        "data.audit",
+        "--fbsi-dir",
+        str(fbsi_dir),
+        "--cvb-dir",
+        str(cvb_dir),
+        "--output",
+        str(output_path),
+        "--fbsi-license",
+        "CC BY 4.0",
+    ]
+
+    first = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=False)
+    assert first.returncode == 0, first.stderr
+    assert output_path.is_file()
+    first_bytes = output_path.read_bytes()
+
+    second = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, check=False)
+    assert second.returncode == 0, second.stderr
+    second_bytes = output_path.read_bytes()
+
+    assert first_bytes == second_bytes
+    assert b"\r\n" not in first_bytes
+    assert first_bytes.endswith(b"\n")
+    text = first_bytes.decode("utf-8")
     assert "CC BY 4.0" in text
     assert "CC BY-NC-SA 4.0" in text
     assert str(tmp_path) not in text
