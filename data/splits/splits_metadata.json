@@ -1,0 +1,109 @@
+{
+  "datasets": {
+    "cvb": {
+      "splits": {
+        "test": {
+          "class_counts": {
+            "beh1": 11,
+            "beh2": 10,
+            "beh3": 10,
+            "beh4": 11,
+            "beh5": 8,
+            "beh6": 11,
+            "beh7": 10,
+            "beh8": 4,
+            "beh9": 1
+          },
+          "count": 76,
+          "file": "cvb_test.csv",
+          "sha256": "58d3b4d32bd769bde977b191b5fdc0dced3478f4d6400f48556531260d96d663"
+        },
+        "train": {
+          "class_counts": {
+            "beh1": 50,
+            "beh2": 45,
+            "beh3": 47,
+            "beh4": 49,
+            "beh5": 39,
+            "beh6": 48,
+            "beh7": 47,
+            "beh8": 21,
+            "beh9": 5
+          },
+          "count": 351,
+          "file": "cvb_train.csv",
+          "sha256": "fca39e3b13d636f45a0746c1efecdb728cc6ced9e7c8f9f8f03eed311b773ee6"
+        },
+        "val": {
+          "class_counts": {
+            "beh1": 10,
+            "beh2": 10,
+            "beh3": 10,
+            "beh4": 10,
+            "beh5": 9,
+            "beh6": 10,
+            "beh7": 10,
+            "beh8": 5,
+            "beh9": 1
+          },
+          "count": 75,
+          "file": "cvb_val.csv",
+          "sha256": "88a3e0821d0d910cd1348b70dba15d55cb5775a098f8c8b59ce094f68924aa83"
+        }
+      },
+      "stratify_by": "beh_code",
+      "total": 502
+    },
+    "fbsi": {
+      "splits": {
+        "test": {
+          "class_counts": {
+            "0.0": 13,
+            "0.5": 40,
+            "1.0": 40,
+            "2.0": 18,
+            "3.0": 40,
+            "4.0": 76
+          },
+          "count": 227,
+          "file": "fbsi_test.csv",
+          "sha256": "bc126398d022276b320d865a8a14de3671f54290d294649de55dabbbc6fc74da"
+        },
+        "train": {
+          "class_counts": {
+            "0.0": 59,
+            "0.5": 186,
+            "1.0": 185,
+            "2.0": 83,
+            "3.0": 189,
+            "4.0": 355
+          },
+          "count": 1057,
+          "file": "fbsi_train.csv",
+          "sha256": "f76ec4edd779e8277e607015c74b161a3cc250286a7332348b1b1dc40da391bd"
+        },
+        "val": {
+          "class_counts": {
+            "0.0": 13,
+            "0.5": 40,
+            "1.0": 40,
+            "2.0": 17,
+            "3.0": 41,
+            "4.0": 76
+          },
+          "count": 227,
+          "file": "fbsi_val.csv",
+          "sha256": "a30ca530319e9da6f7722366c301a64b540dbcda05c6343c8db2bcba5d4152bc"
+        }
+      },
+      "stratify_by": "score",
+      "total": 1511
+    }
+  },
+  "seed": 42,
+  "target_ratios": {
+    "test": 0.15,
+    "train": 0.7,
+    "val": 0.15
+  }
+}
