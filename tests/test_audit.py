@@ -3,7 +3,12 @@ from pathlib import Path
 
 import pytest
 
-from data.audit import audit_fbsi
+from data.audit import (
+    audit_cvb,
+    audit_fbsi,
+    parse_cvb_beh_code,
+    parse_cvb_recording_prefix,
+)
 
 SDSU_SCORES = [0.0, 0.5, 1.0, 2.0, 3.0, 4.0]
 SCORE_DIR_NAMES = {
@@ -367,3 +372,379 @@ def test_audit_fbsi_accepts_str_path_and_detects_date_column(tmp_path: Path) -> 
 
     assert result["has_date_metadata"] is True
     assert result["integrity"]["ok"] is True
+
+
+def _write_cvb_clip(
+    cvb_root: Path,
+    clip_id: str,
+    images: list[dict[str, object]],
+    annotations: list[dict[str, object]],
+    *,
+    raw_frame_count: int | None = None,
+    write_json: bool = True,
+    categories: list[dict[str, object]] | None = None,
+) -> None:
+    if write_json:
+        json_path = cvb_root / "annotations" / clip_id / "annotations" / "instances_default.json"
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "licenses": [{"name": "", "id": 0, "url": ""}],
+            "info": {"contributor": "", "date_created": "", "description": ""},
+            "categories": categories
+            if categories is not None
+            else [{"id": 1, "name": "cow", "supercategory": ""}],
+            "images": images,
+            "annotations": annotations,
+        }
+        json_path.write_text(json.dumps(payload), encoding="utf-8")
+    else:
+        (cvb_root / "annotations" / clip_id / "annotations").mkdir(parents=True, exist_ok=True)
+
+    if raw_frame_count is not None:
+        raw_dir = cvb_root / "raw_frames" / clip_id
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(1, raw_frame_count + 1):
+            (raw_dir / f"img_{idx:05d}.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+
+
+def _make_coco_images(count: int, width: int = 1920, height: int = 1080) -> list[dict[str, object]]:
+    return [
+        {"id": idx, "width": width, "height": height, "file_name": f"img_{idx:05d}.jpg"}
+        for idx in range(1, count + 1)
+    ]
+
+
+def _make_coco_ann(
+    ann_id: int,
+    image_id: int,
+    *,
+    bbox: list[float],
+    behavior: str,
+    animal_id: str | None = "cow_1",
+    track_id: int | None = 0,
+) -> dict[str, object]:
+    attrs: dict[str, object] = {
+        "behavior": behavior,
+        "occluded": False,
+        "rotation": 0.0,
+        "keyframe": True,
+    }
+    if animal_id is not None:
+        attrs["id"] = animal_id
+    if track_id is not None:
+        attrs["track_id"] = track_id
+    return {
+        "id": ann_id,
+        "image_id": image_id,
+        "category_id": 1,
+        "segmentation": [],
+        "area": bbox[2] * bbox[3],
+        "bbox": bbox,
+        "iscrowd": 0,
+        "attributes": attrs,
+    }
+
+
+def test_parse_cvb_helpers() -> None:
+    clip = "0002_arm01_gopro1_20200322_222554_beh7_ani1_ins1_cut_1"
+    assert parse_cvb_beh_code(clip) == "beh7"
+    assert parse_cvb_recording_prefix(clip) == "0002_arm01_gopro1_20200322_222554"
+
+    unmatched = "custom_clip_without_code"
+    assert parse_cvb_beh_code(unmatched) is None
+    assert parse_cvb_recording_prefix(unmatched) == unmatched
+
+
+def test_audit_cvb_valid_complete_dataset(tmp_path: Path) -> None:
+    clip_a = "0001_arm01_gopro1_20200322_100000_beh1_ani1_ins1_cut_1"
+    clip_b = "0001_arm01_gopro1_20200322_100000_beh7_ani2_ins1_cut_2"
+    clip_c = "0002_arm01_gopro2_20200323_110000_beh2_ani1_ins1_cut_1"
+
+    # clip_a: 2 frames (1920x1080), 3 annotations: grazing x2, none x1 (dominant: grazing)
+    _write_cvb_clip(
+        tmp_path,
+        clip_a,
+        images=_make_coco_images(2, width=1920, height=1080),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[100.0, 200.0, 50.0, 60.0],
+                behavior="grazing",
+                animal_id="cow_1",
+                track_id=0,
+            ),
+            _make_coco_ann(
+                2,
+                2,
+                bbox=[110.0, 210.0, 55.0, 65.0],
+                behavior="grazing",
+                animal_id="unknown",
+                track_id=1,
+            ),
+            _make_coco_ann(
+                3,
+                2,
+                bbox=[300.0, 400.0, 70.0, 80.0],
+                behavior="none",
+                animal_id="cow_2",
+                track_id=2,
+            ),
+        ],
+        raw_frame_count=2,
+    )
+
+    # clip_b: 3 frames (1920x1080), 2 annotations: all "none" (dominant fallback: "none")
+    _write_cvb_clip(
+        tmp_path,
+        clip_b,
+        images=_make_coco_images(3, width=1920, height=1080),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[50.0, 60.0, 40.0, 50.0],
+                behavior="none",
+                animal_id="unknown",
+                track_id=0,
+            ),
+            _make_coco_ann(
+                2,
+                2,
+                bbox=[52.0, 62.0, 40.0, 50.0],
+                behavior="none",
+                animal_id="cow_3",
+                track_id=None,
+            ),
+        ],
+        raw_frame_count=3,
+    )
+
+    # clip_c: 2 frames (1280x720), tie between "walking" (1) and "drinking" (1) -> "drinking"
+    _write_cvb_clip(
+        tmp_path,
+        clip_c,
+        images=_make_coco_images(2, width=1280, height=720),
+        annotations=[
+            _make_coco_ann(
+                1, 1, bbox=[10.0, 20.0, 30.0, 40.0], behavior="walking", animal_id=None, track_id=5
+            ),
+            _make_coco_ann(
+                2,
+                2,
+                bbox=[15.0, 25.0, 35.0, 45.0],
+                behavior="drinking",
+                animal_id="cow_4",
+                track_id=6,
+            ),
+        ],
+        raw_frame_count=2,
+    )
+
+    ava_dir = tmp_path / "cvb_in_ava_format"
+    ava_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ["ava_train_set.csv", "ava_val_set.csv", "behaviour_list.pbtx"]:
+        (ava_dir / fname).write_text("dummy\n", encoding="utf-8")
+
+    before = _snapshot_tree(tmp_path)
+    result = audit_cvb(tmp_path)
+    after = _snapshot_tree(tmp_path)
+
+    assert before == after
+    assert result["dataset"] == "CVB"
+    assert result["license"] == "CC BY-NC-SA 4.0"
+    assert result["annotation_clip_count"] == 3
+    assert result["raw_frame_clip_count"] == 3
+    assert result["valid_json_clip_count"] == 3
+    assert result["clips_matched"] is True
+    assert result["total_frames_annotated"] == 7
+    assert result["total_raw_frame_files"] == 7
+    assert result["frames_per_clip"] == {"min": 2, "max": 3, "distribution": {2: 2, 3: 1}}
+    assert result["resolutions"] == {"1280x720": 2, "1920x1080": 5}
+    assert result["coco_schema"] == {
+        "top_level_keys": ["annotations", "categories", "images", "info", "licenses"],
+        "categories": ["cow"],
+        "bbox_format": "pixels [x, y, w, h]",
+        "bbox_normalized_detected": False,
+        "bbox_max_value": 400.0,
+        "annotation_attribute_keys": [
+            "behavior",
+            "id",
+            "keyframe",
+            "occluded",
+            "rotation",
+            "track_id",
+        ],
+    }
+    assert result["total_annotations"] == 7
+    assert result["track_id_coverage"] == {
+        "present": 6,
+        "missing": 1,
+        "pct": round(6 / 7 * 100.0, 4),
+    }
+    assert result["animal_id_coverage"] == {
+        "known": 4,
+        "unknown": 2,
+        "missing": 1,
+        "known_pct": round(4 / 7 * 100.0, 4),
+        "unknown_pct": round(2 / 7 * 100.0, 4),
+    }
+    assert result["behavior_annotation_counts"] == {
+        "drinking": 1,
+        "grazing": 2,
+        "none": 3,
+        "walking": 1,
+    }
+    assert result["behavior_clip_counts"] == {
+        "drinking": 1,
+        "grazing": 1,
+        "none": 2,
+        "walking": 1,
+    }
+    assert result["dominant_behavior_clip_counts"] == {
+        "drinking": 1,
+        "grazing": 1,
+        "none": 1,
+    }
+    assert result["beh_code_distribution"] == {"beh1": 1, "beh2": 1, "beh7": 1}
+    assert result["recording_prefixes"] == {
+        "total_distinct": 2,
+        "shared_prefix_count": 1,
+        "clips_in_shared_prefixes": 2,
+        "max_clips_per_prefix": 2,
+    }
+    assert result["ava_format_dir"] == {
+        "exists": True,
+        "files": ["ava_train_set.csv", "ava_val_set.csv", "behaviour_list.pbtx"],
+    }
+    assert result["integrity"] == {
+        "ok": True,
+        "missing_json_clips": [],
+        "invalid_json_clips": [],
+        "missing_raw_frame_clips": [],
+        "extra_raw_frame_clips": [],
+        "frame_count_mismatches": [],
+    }
+
+    serialized = json.dumps(result, sort_keys=True)
+    assert isinstance(serialized, str)
+    assert audit_cvb(str(tmp_path)) == result
+
+
+def test_audit_cvb_integrity_inconsistencies_continue_valid_clips(tmp_path: Path) -> None:
+    clip_valid = "0001_arm01_gopro1_20200322_100000_beh1_ani1_ins1_cut_1"
+    clip_missing_json = "0001_arm01_gopro1_20200322_100000_beh2_ani1_ins1_cut_2"
+    clip_invalid_json = "0001_arm01_gopro1_20200322_100000_beh3_ani1_ins1_cut_3"
+    clip_missing_raw = "0002_arm01_gopro2_20200323_110000_beh4_ani1_ins1_cut_1"
+    clip_extra_raw = "0003_arm01_gopro3_20200324_120000_beh5_ani1_ins1_cut_1"
+
+    _write_cvb_clip(
+        tmp_path,
+        clip_valid,
+        images=_make_coco_images(2),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[10.0, 20.0, 30.0, 40.0],
+                behavior="grazing",
+                animal_id="cow_1",
+                track_id=0,
+            )
+        ],
+        raw_frame_count=2,
+    )
+    _write_cvb_clip(
+        tmp_path,
+        clip_missing_json,
+        images=[],
+        annotations=[],
+        raw_frame_count=1,
+        write_json=False,
+    )
+    _write_cvb_clip(
+        tmp_path,
+        clip_invalid_json,
+        images=[],
+        annotations=[],
+        raw_frame_count=1,
+        write_json=False,
+    )
+    (
+        tmp_path / "annotations" / clip_invalid_json / "annotations" / "instances_default.json"
+    ).write_text("{not valid json", encoding="utf-8")
+
+    _write_cvb_clip(
+        tmp_path,
+        clip_missing_raw,
+        images=_make_coco_images(3),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[10.0, 20.0, 30.0, 40.0],
+                behavior="standing",
+                animal_id="cow_2",
+                track_id=1,
+            )
+        ],
+        raw_frame_count=None,
+    )
+
+    extra_raw_dir = tmp_path / "raw_frames" / clip_extra_raw
+    extra_raw_dir.mkdir(parents=True, exist_ok=True)
+    (extra_raw_dir / "img_00001.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+
+    result = audit_cvb(tmp_path)
+
+    assert result["annotation_clip_count"] == 4
+    assert result["raw_frame_clip_count"] == 4
+    assert result["valid_json_clip_count"] == 2
+    assert result["clips_matched"] is False
+    assert result["total_frames_annotated"] == 5
+    assert result["total_raw_frame_files"] == 5
+    assert result["total_annotations"] == 2
+    assert result["ava_format_dir"] == {"exists": False, "files": []}
+    assert result["integrity"] == {
+        "ok": False,
+        "missing_json_clips": [clip_missing_json],
+        "invalid_json_clips": [clip_invalid_json],
+        "missing_raw_frame_clips": [clip_missing_raw],
+        "extra_raw_frame_clips": [clip_extra_raw],
+        "frame_count_mismatches": [],
+    }
+
+
+def test_audit_cvb_frame_count_mismatch(tmp_path: Path) -> None:
+    clip = "0001_arm01_gopro1_20200322_100000_beh1_ani1_ins1_cut_1"
+    _write_cvb_clip(
+        tmp_path,
+        clip,
+        images=_make_coco_images(4),
+        annotations=[
+            _make_coco_ann(
+                1,
+                1,
+                bbox=[10.0, 20.0, 30.0, 40.0],
+                behavior="grazing",
+                animal_id="cow_1",
+                track_id=0,
+            )
+        ],
+        raw_frame_count=3,
+    )
+
+    result = audit_cvb(tmp_path)
+
+    assert result["clips_matched"] is True
+    assert result["total_frames_annotated"] == 4
+    assert result["total_raw_frame_files"] == 3
+    assert result["integrity"]["ok"] is False
+    assert result["integrity"]["frame_count_mismatches"] == [
+        {"clip_id": clip, "json_frames": 4, "raw_frames": 3}
+    ]
+
+
+def test_audit_cvb_missing_annotations_dir_raises(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        audit_cvb(tmp_path)
