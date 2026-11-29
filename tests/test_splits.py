@@ -18,6 +18,8 @@ from data.splits import (
     load_fbsi_split,
     main,
     save_splits,
+    validate_cvb_splits,
+    validate_fbsi_splits,
 )
 
 SCORE_DIR_NAMES = {
@@ -688,3 +690,284 @@ def test_cli_main_generates_byte_identical_outputs(tmp_path: Path) -> None:
     ):
         assert (out_a / filename).is_file()
         assert (out_a / filename).read_bytes() == (out_b / filename).read_bytes()
+
+
+def _build_valid_fbsi_splits(
+    counts: dict[str, int] | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Constrói splits sintéticos válidos do FBSI em memória."""
+    if counts is None:
+        counts = {"train": 70, "val": 15, "test": 15}
+
+    splits: dict[str, pd.DataFrame] = {}
+    for split_name, count in counts.items():
+        rows = [
+            {
+                "name_id": f"{split_name}_fbsi_{i:04d}",
+                "image_path": f"dataset/Score 0/{split_name}_fbsi_{i:04d}.jpg",
+                "score": FBSI_EXPECTED_SCORES[i % len(FBSI_EXPECTED_SCORES)],
+                "farm": (i % 4) + 1,
+                "adjustment": "keep",
+                "split": split_name,
+            }
+            for i in range(count)
+        ]
+        splits[split_name] = pd.DataFrame(rows, columns=list(FBSI_COLUMNS))
+    return splits
+
+
+def _build_valid_cvb_splits(
+    counts: dict[str, int] | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Constrói splits sintéticos válidos do CVB em memória."""
+    if counts is None:
+        counts = {"train": 70, "val": 15, "test": 15}
+
+    beh_codes = ("beh1", "beh2", "beh3", "beh4", "beh9")
+    splits: dict[str, pd.DataFrame] = {}
+    for split_name, count in counts.items():
+        rows = [
+            {
+                "clip_id": f"cam1_20240101_{beh_codes[i % len(beh_codes)]}_{split_name}_{i:04d}",
+                "beh_code": beh_codes[i % len(beh_codes)],
+                "dominant_behavior": "walking",
+                "num_frames": 30,
+                "recording_prefix": "cam1_20240101",
+                "split": split_name,
+            }
+            for i in range(count)
+        ]
+        splits[split_name] = pd.DataFrame(rows, columns=list(CVB_COLUMNS))
+    return splits
+
+
+def test_validate_fbsi_splits_accepts_valid_and_generated_splits(tmp_path: Path) -> None:
+    valid_splits = _build_valid_fbsi_splits()
+    validate_fbsi_splits(valid_splits, expected_total=100)
+
+    fbsi_dir, total = _create_synthetic_fbsi(tmp_path)
+    generated = generate_fbsi_splits(fbsi_dir, seed=42)
+    validate_fbsi_splits(generated, expected_total=total)
+
+
+@pytest.mark.parametrize(("source_split", "target_split"), [("train", "test"), ("val", "test")])
+def test_validate_fbsi_splits_detects_name_id_overlap(
+    source_split: str,
+    target_split: str,
+) -> None:
+    splits = _build_valid_fbsi_splits()
+    leaked_id = str(splits[source_split].iloc[0]["name_id"])
+    splits[target_split].loc[0, "name_id"] = leaked_id
+
+    with pytest.raises(ValueError, match=leaked_id):
+        validate_fbsi_splits(splits, expected_total=100)
+
+
+def test_validate_fbsi_splits_detects_image_path_overlap() -> None:
+    splits = _build_valid_fbsi_splits()
+    leaked_path = str(splits["train"].iloc[0]["image_path"])
+    splits["test"].loc[0, "name_id"] = "distinct_name_id_999"
+    splits["test"].loc[0, "image_path"] = leaked_path
+
+    with pytest.raises(ValueError, match=leaked_path):
+        validate_fbsi_splits(splits, expected_total=100)
+
+
+def test_validate_fbsi_splits_detects_within_split_duplicates() -> None:
+    splits_dup_id = _build_valid_fbsi_splits()
+    dup_id = str(splits_dup_id["train"].iloc[0]["name_id"])
+    splits_dup_id["train"].loc[1, "name_id"] = dup_id
+
+    with pytest.raises(ValueError, match=dup_id):
+        validate_fbsi_splits(splits_dup_id, expected_total=100)
+
+    splits_dup_path = _build_valid_fbsi_splits()
+    dup_path = str(splits_dup_path["val"].iloc[0]["image_path"])
+    splits_dup_path["val"].loc[1, "image_path"] = dup_path
+
+    with pytest.raises(ValueError, match=dup_path):
+        validate_fbsi_splits(splits_dup_path, expected_total=100)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        r"dataset\Score 0\train_fbsi_0000.jpg",
+        "/dataset/Score 0/train_fbsi_0000.jpg",
+        "C:/dataset/Score 0/train_fbsi_0000.jpg",
+    ],
+)
+def test_validate_fbsi_splits_detects_non_posix_image_paths(bad_path: str) -> None:
+    splits = _build_valid_fbsi_splits()
+    splits["train"].loc[0, "image_path"] = bad_path
+
+    with pytest.raises(ValueError) as exc_info:
+        validate_fbsi_splits(splits, expected_total=100)
+
+    assert bad_path in str(exc_info.value)
+
+
+def test_validate_fbsi_splits_detects_wrong_expected_total() -> None:
+    splits = _build_valid_fbsi_splits()
+
+    with pytest.raises(ValueError, match="101"):
+        validate_fbsi_splits(splits, expected_total=101)
+
+
+def test_validate_fbsi_splits_detects_skewed_proportions() -> None:
+    skewed_splits = _build_valid_fbsi_splits({"train": 180, "val": 10, "test": 10})
+
+    with pytest.raises(ValueError):
+        validate_fbsi_splits(skewed_splits, expected_total=200)
+
+
+def test_validate_fbsi_splits_detects_missing_score_stratum_in_test() -> None:
+    splits = _build_valid_fbsi_splits()
+    splits["test"].loc[splits["test"]["score"] == 4.0, "score"] = 0.0
+
+    with pytest.raises(ValueError, match="4.0"):
+        validate_fbsi_splits(splits, expected_total=100)
+
+    # Também valida quando expected_scores=None (união dos scores observados)
+    with pytest.raises(ValueError, match="4.0"):
+        validate_fbsi_splits(splits, expected_total=100, expected_scores=None)
+
+
+def test_validate_fbsi_splits_detects_structural_and_split_column_errors() -> None:
+    splits_missing_key = _build_valid_fbsi_splits()
+    del splits_missing_key["test"]
+    with pytest.raises(ValueError):
+        validate_fbsi_splits(splits_missing_key)
+
+    splits_empty = _build_valid_fbsi_splits()
+    splits_empty["val"] = splits_empty["val"].iloc[0:0]
+    with pytest.raises(ValueError):
+        validate_fbsi_splits(splits_empty)
+
+    splits_missing_col = _build_valid_fbsi_splits()
+    splits_missing_col["train"] = splits_missing_col["train"].drop(columns=["image_path"])
+    with pytest.raises(ValueError):
+        validate_fbsi_splits(splits_missing_col)
+
+    splits_bad_label = _build_valid_fbsi_splits()
+    splits_bad_label["train"].loc[0, "split"] = "val"
+    with pytest.raises(ValueError):
+        validate_fbsi_splits(splits_bad_label)
+
+
+def test_validate_cvb_splits_accepts_valid_and_generated_splits(tmp_path: Path) -> None:
+    valid_splits = _build_valid_cvb_splits()
+    validate_cvb_splits(valid_splits, expected_total=100)
+
+    cvb_dir, total = _create_synthetic_cvb(tmp_path)
+    generated = generate_cvb_splits(cvb_dir, seed=42)
+    validate_cvb_splits(generated, expected_total=total)
+
+
+@pytest.mark.parametrize(("source_split", "target_split"), [("train", "test"), ("val", "test")])
+def test_validate_cvb_splits_detects_clip_id_overlap(
+    source_split: str,
+    target_split: str,
+) -> None:
+    splits = _build_valid_cvb_splits()
+    leaked_clip = str(splits[source_split].iloc[0]["clip_id"])
+    splits[target_split].loc[0, "clip_id"] = leaked_clip
+
+    with pytest.raises(ValueError, match=leaked_clip):
+        validate_cvb_splits(splits, expected_total=100)
+
+
+def test_validate_cvb_splits_detects_within_split_duplicate_clip_id() -> None:
+    splits = _build_valid_cvb_splits()
+    dup_clip = str(splits["train"].iloc[0]["clip_id"])
+    splits["train"].loc[1, "clip_id"] = dup_clip
+
+    with pytest.raises(ValueError, match=dup_clip):
+        validate_cvb_splits(splits, expected_total=100)
+
+
+def test_validate_cvb_splits_detects_wrong_expected_total() -> None:
+    splits = _build_valid_cvb_splits()
+
+    with pytest.raises(ValueError, match="99"):
+        validate_cvb_splits(splits, expected_total=99)
+
+
+def test_validate_cvb_splits_detects_skewed_proportions() -> None:
+    skewed_splits = _build_valid_cvb_splits({"train": 180, "val": 10, "test": 10})
+
+    with pytest.raises(ValueError):
+        validate_cvb_splits(skewed_splits, expected_total=200)
+
+
+@pytest.mark.parametrize("target_split", ["val", "test"])
+def test_validate_cvb_splits_detects_missing_beh_code_stratum(target_split: str) -> None:
+    splits = _build_valid_cvb_splits()
+    splits[target_split].loc[splits[target_split]["beh_code"] == "beh9", "beh_code"] = "beh1"
+
+    with pytest.raises(ValueError, match="beh9"):
+        validate_cvb_splits(splits, expected_total=100)
+
+    with pytest.raises(ValueError, match="beh10"):
+        validate_cvb_splits(
+            _build_valid_cvb_splits(),
+            expected_total=100,
+            expected_beh_codes=("beh1", "beh2", "beh3", "beh4", "beh9", "beh10"),
+        )
+
+
+def test_validate_cvb_splits_detects_structural_and_split_column_errors() -> None:
+    splits_missing_key = _build_valid_cvb_splits()
+    del splits_missing_key["val"]
+    with pytest.raises(ValueError):
+        validate_cvb_splits(splits_missing_key)
+
+    splits_empty = _build_valid_cvb_splits()
+    splits_empty["test"] = splits_empty["test"].iloc[0:0]
+    with pytest.raises(ValueError):
+        validate_cvb_splits(splits_empty)
+
+    splits_missing_col = _build_valid_cvb_splits()
+    splits_missing_col["train"] = splits_missing_col["train"].drop(columns=["beh_code"])
+    with pytest.raises(ValueError):
+        validate_cvb_splits(splits_missing_col)
+
+    splits_bad_label = _build_valid_cvb_splits()
+    splits_bad_label["val"].loc[0, "split"] = "test"
+    with pytest.raises(ValueError):
+        validate_cvb_splits(splits_bad_label)
+
+
+def test_cli_main_validates_before_saving(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import data.splits as splits_module
+
+    fbsi_dir, _ = _create_synthetic_fbsi(tmp_path)
+    cvb_dir, _ = _create_synthetic_cvb(tmp_path)
+    out_dir = tmp_path / "cli_invalid"
+
+    broken_fbsi = _build_valid_fbsi_splits()
+    leaked_id = str(broken_fbsi["train"].iloc[0]["name_id"])
+    broken_fbsi["test"].loc[0, "name_id"] = leaked_id
+
+    monkeypatch.setattr(
+        splits_module, "generate_fbsi_splits", lambda *_args, **_kwargs: broken_fbsi
+    )
+
+    with pytest.raises(ValueError, match=leaked_id):
+        main(
+            [
+                "--fbsi-dir",
+                str(fbsi_dir),
+                "--cvb-dir",
+                str(cvb_dir),
+                "--output-dir",
+                str(out_dir),
+                "--seed",
+                "42",
+            ]
+        )
+
+    assert not out_dir.exists()
