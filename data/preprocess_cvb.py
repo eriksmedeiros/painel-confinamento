@@ -6,8 +6,10 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Real
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
+
+from PIL import Image
 
 DEFAULT_STRIDE = 6
 DEFAULT_MAX_SIDE = 640
@@ -177,3 +179,46 @@ def convert_frame_annotations_to_yolo(
             yolo_lines.append(conversion.line)
 
     return yolo_lines, clamped_boxes, dropped_degenerate_boxes
+
+
+def resize_frame(
+    source_path: Path | str,
+    destination_path: Path | str,
+    max_side: int = DEFAULT_MAX_SIDE,
+    jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+) -> tuple[int, int]:
+    """Redimensiona quadro preservando proporção (sem upscaling) e salva em JPEG leve."""
+    if isinstance(max_side, bool) or not isinstance(max_side, int) or max_side < 1:
+        raise ValueError(f"Parâmetro 'max_side' inválido: {max_side!r}. Deve ser inteiro >= 1.")
+    if (
+        isinstance(jpeg_quality, bool)
+        or not isinstance(jpeg_quality, int)
+        or not (1 <= jpeg_quality <= 100)
+    ):
+        raise ValueError(
+            f"Parâmetro 'jpeg_quality' inválido: {jpeg_quality!r}. Deve ser inteiro entre 1 e 100."
+        )
+
+    src = Path(source_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Arquivo de origem não encontrado: {src}")
+    dst = Path(destination_path)
+
+    with Image.open(src) as img:
+        working = img.convert("RGB") if img.mode != "RGB" else img
+        orig_w, orig_h = working.size
+        if max(orig_w, orig_h) > max_side:
+            if orig_w >= orig_h:
+                new_w = max_side
+                new_h = max(1, round(orig_h * (max_side / orig_w)))
+            else:
+                new_h = max_side
+                new_w = max(1, round(orig_w * (max_side / orig_h)))
+            working = working.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        else:
+            new_w, new_h = orig_w, orig_h
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        working.save(dst, format="JPEG", quality=jpeg_quality, optimize=True)
+
+    return new_w, new_h

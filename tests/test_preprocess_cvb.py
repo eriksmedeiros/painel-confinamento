@@ -3,8 +3,10 @@ from __future__ import annotations
 import copy
 import math
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from data.preprocess_cvb import (
     DEFAULT_CONTINGENCY_CLIPS,
@@ -17,6 +19,7 @@ from data.preprocess_cvb import (
     YoloBoxConversion,
     coco_bbox_to_yolo,
     convert_frame_annotations_to_yolo,
+    resize_frame,
     select_subsampled_frames,
 )
 
@@ -360,3 +363,118 @@ def test_convert_frame_annotations_background_frame_returns_empty() -> None:
 def test_convert_frame_annotations_missing_bbox_raises() -> None:
     with pytest.raises(ValueError, match="bbox"):
         convert_frame_annotations_to_yolo([{"id": 1, "category_id": 1}], 1920, 1080)
+
+
+def _make_rich_rgb_image(width: int, height: int) -> Image.Image:
+    """Cria imagem RGB sintética com gradientes e ruído para compressão realista."""
+    r = Image.linear_gradient("L").resize((width, height))
+    g = Image.radial_gradient("L").resize((width, height))
+    b = Image.effect_noise((width, height), 40.0)
+    return Image.merge("RGB", (r, g, b))
+
+
+def test_resize_frame_full_hd_landscape_and_read_only_source(tmp_path: Path) -> None:
+    source_path = tmp_path / "source_1080p.jpg"
+    dest_path = tmp_path / "dest_360p.jpg"
+    _make_rich_rgb_image(1920, 1080).save(source_path, format="JPEG", quality=95)
+    source_bytes_before = source_path.read_bytes()
+
+    result = resize_frame(source_path, dest_path)
+
+    assert result == (640, 360)
+    assert dest_path.exists()
+    assert source_path.read_bytes() == source_bytes_before
+    assert dest_path.stat().st_size < len(source_bytes_before) * 0.4
+
+    with Image.open(dest_path) as out_img:
+        assert out_img.format == "JPEG"
+        assert out_img.mode == "RGB"
+        assert out_img.size == (640, 360)
+
+
+def test_resize_frame_portrait_1080x1920(tmp_path: Path) -> None:
+    source_path = tmp_path / "portrait.jpg"
+    dest_path = tmp_path / "portrait_out.jpg"
+    _make_rich_rgb_image(1080, 1920).save(source_path, format="JPEG", quality=90)
+
+    result = resize_frame(str(source_path), str(dest_path))
+
+    assert result == (360, 640)
+    with Image.open(dest_path) as out_img:
+        assert out_img.format == "JPEG"
+        assert out_img.size == (360, 640)
+
+
+@pytest.mark.parametrize("dimensions", [(480, 270), (640, 360)])
+def test_resize_frame_does_not_upscale_at_or_below_max_side(
+    tmp_path: Path, dimensions: tuple[int, int]
+) -> None:
+    source_path = tmp_path / f"small_{dimensions[0]}x{dimensions[1]}.png"
+    dest_path = tmp_path / f"out_{dimensions[0]}x{dimensions[1]}.jpg"
+    _make_rich_rgb_image(*dimensions).save(source_path, format="PNG")
+
+    result = resize_frame(source_path, dest_path)
+
+    assert result == dimensions
+    with Image.open(dest_path) as out_img:
+        assert out_img.format == "JPEG"
+        assert out_img.size == dimensions
+
+
+@pytest.mark.parametrize(
+    ("mode", "color"),
+    [
+        ("RGBA", (120, 180, 220, 128)),
+        ("L", 140),
+    ],
+)
+def test_resize_frame_converts_non_rgb_inputs_to_rgb_jpeg(
+    tmp_path: Path, mode: str, color: object
+) -> None:
+    source_path = tmp_path / f"input_{mode}.png"
+    dest_path = tmp_path / f"output_{mode}.jpg"
+    Image.new(mode, (800, 400), color=color).save(source_path, format="PNG")
+
+    result = resize_frame(source_path, dest_path)
+
+    assert result == (640, 320)
+    with Image.open(dest_path) as out_img:
+        assert out_img.format == "JPEG"
+        assert out_img.mode == "RGB"
+        assert out_img.size == (640, 320)
+
+
+def test_resize_frame_creates_nested_destination_parent_dirs(tmp_path: Path) -> None:
+    source_path = tmp_path / "src.jpg"
+    dest_path = tmp_path / "nested" / "sub" / "clip_01" / "img_00001.jpg"
+    Image.new("RGB", (640, 360), color=(50, 100, 150)).save(source_path, format="JPEG")
+
+    result = resize_frame(source_path, dest_path)
+
+    assert result == (640, 360)
+    assert dest_path.is_file()
+
+
+@pytest.mark.parametrize("bad_max_side", [0, -1, True])
+def test_resize_frame_invalid_max_side_raises(tmp_path: Path, bad_max_side: int) -> None:
+    source_path = tmp_path / "src.jpg"
+    dest_path = tmp_path / "dst.jpg"
+    Image.new("RGB", (100, 100)).save(source_path, format="JPEG")
+
+    with pytest.raises(ValueError, match="max_side"):
+        resize_frame(source_path, dest_path, max_side=bad_max_side)
+
+
+@pytest.mark.parametrize("bad_quality", [0, 101, False])
+def test_resize_frame_invalid_jpeg_quality_raises(tmp_path: Path, bad_quality: int) -> None:
+    source_path = tmp_path / "src.jpg"
+    dest_path = tmp_path / "dst.jpg"
+    Image.new("RGB", (100, 100)).save(source_path, format="JPEG")
+
+    with pytest.raises(ValueError, match="jpeg_quality"):
+        resize_frame(source_path, dest_path, jpeg_quality=bad_quality)
+
+
+def test_resize_frame_missing_source_raises_file_not_found(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        resize_frame(tmp_path / "does_not_exist.jpg", tmp_path / "out.jpg")
