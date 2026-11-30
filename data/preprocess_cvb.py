@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import math
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from PIL import Image
+
+from data.splits import DEFAULT_SEED, DEFAULT_SPLITS_DIR, VALID_SPLITS, load_cvb_split
+from train.seed import set_seed
 
 DEFAULT_STRIDE = 6
 DEFAULT_MAX_SIDE = 640
@@ -18,6 +23,14 @@ DEFAULT_MAX_ARCHIVE_BYTES = 15_000_000_000
 DEFAULT_CONTINGENCY_CLIPS = 250
 YOLO_CLASS_ID = 0
 YOLO_CLASS_NAME = "cow"
+DATA_YAML_CONTENT = (
+    "path: .\n"
+    "train: images/train\n"
+    "val: images/val\n"
+    "test: images/test\n"
+    "names:\n"
+    f"  {YOLO_CLASS_ID}: {YOLO_CLASS_NAME}\n"
+)
 _MICRO_UNIT_SCALE = 1_000_000
 
 
@@ -28,6 +41,28 @@ class YoloBoxConversion:
     line: str | None
     clamped: bool
     dropped: bool
+
+
+def _validate_int_param(
+    value: Any,
+    name: str,
+    *,
+    min_value: int,
+    max_value: int | None = None,
+) -> int:
+    """Valida parâmetro inteiro (rejeitando bool) dentro do intervalo especificado."""
+    is_bad_type = isinstance(value, bool) or not isinstance(value, int)
+    if max_value is None:
+        if is_bad_type or value < min_value:
+            raise ValueError(
+                f"Parâmetro '{name}' inválido: {value!r}. Deve ser inteiro >= {min_value}."
+            )
+    elif is_bad_type or not (min_value <= value <= max_value):
+        raise ValueError(
+            f"Parâmetro '{name}' inválido: {value!r}. "
+            f"Deve ser inteiro entre {min_value} e {max_value}."
+        )
+    return value
 
 
 def _as_finite_float(value: Any, name: str) -> float:
@@ -91,8 +126,7 @@ def select_subsampled_frames(
     stride: int = DEFAULT_STRIDE,
 ) -> list[dict[str, Any]]:
     """Ordena registros de imagem por basename e seleciona quadros a cada ``stride`` passos."""
-    if isinstance(stride, bool) or not isinstance(stride, int) or stride < 1:
-        raise ValueError(f"Parâmetro 'stride' inválido: {stride!r}. Deve ser inteiro >= 1.")
+    _validate_int_param(stride, "stride", min_value=1)
 
     ordered = sorted(images, key=_frame_sort_key)
     return [record for idx, record in enumerate(ordered) if idx % stride == 0]
@@ -106,8 +140,7 @@ def coco_bbox_to_yolo(
 ) -> YoloBoxConversion:
     """Converte bbox COCO ``[x, y, w, h]`` em pixels para linha YOLO normalizada."""
     width, height = _validate_dimensions(image_width, image_height)
-    if isinstance(class_id, bool) or not isinstance(class_id, int) or class_id < 0:
-        raise ValueError(f"Parâmetro 'class_id' inválido: {class_id!r}. Deve ser inteiro >= 0.")
+    _validate_int_param(class_id, "class_id", min_value=0)
     if isinstance(bbox, (str, bytes)) or not isinstance(bbox, Sequence) or len(bbox) != 4:
         raise ValueError(f"Parâmetro 'bbox' inválido: {bbox!r}. Deve ter exatamente 4 valores.")
 
@@ -188,16 +221,8 @@ def resize_frame(
     jpeg_quality: int = DEFAULT_JPEG_QUALITY,
 ) -> tuple[int, int]:
     """Redimensiona quadro preservando proporção (sem upscaling) e salva em JPEG leve."""
-    if isinstance(max_side, bool) or not isinstance(max_side, int) or max_side < 1:
-        raise ValueError(f"Parâmetro 'max_side' inválido: {max_side!r}. Deve ser inteiro >= 1.")
-    if (
-        isinstance(jpeg_quality, bool)
-        or not isinstance(jpeg_quality, int)
-        or not (1 <= jpeg_quality <= 100)
-    ):
-        raise ValueError(
-            f"Parâmetro 'jpeg_quality' inválido: {jpeg_quality!r}. Deve ser inteiro entre 1 e 100."
-        )
+    _validate_int_param(max_side, "max_side", min_value=1)
+    _validate_int_param(jpeg_quality, "jpeg_quality", min_value=1, max_value=100)
 
     src = Path(source_path)
     if not src.is_file():
@@ -222,3 +247,383 @@ def resize_frame(
         working.save(dst, format="JPEG", quality=jpeg_quality, optimize=True)
 
     return new_w, new_h
+
+
+def write_data_yaml(output_dir: Path | str) -> Path:
+    """Grava ``data.yaml`` com caminhos POSIX relativos para consumo pelo ``ultralytics``."""
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    data_yaml_path = out_dir / "data.yaml"
+    with data_yaml_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(DATA_YAML_CONTENT)
+    return data_yaml_path
+
+
+def _validate_output_outside_cvb(cvb_path: Path, output_path: Path) -> None:
+    """Garante que ``output_dir`` não coincide nem reside dentro de ``cvb_dir``."""
+    resolved_cvb = cvb_path.resolve()
+    resolved_out = output_path.resolve()
+    if resolved_out == resolved_cvb or resolved_out.is_relative_to(resolved_cvb):
+        raise ValueError(
+            f"Parâmetro 'output_dir' inválido ({output_path}): "
+            "não pode coincidir ou residir dentro de 'cvb_dir' (invariante somente leitura)."
+        )
+
+
+def _load_and_validate_cvb_splits(splits_dir: Path | str) -> dict[str, dict[str, str]]:
+    """Carrega ``cvb_{train,val,test}.csv`` via ``load_cvb_split`` e valida isolamento."""
+    beh_code_by_split: dict[str, dict[str, str]] = {}
+    owner_by_clip: dict[str, str] = {}
+
+    for split_name in VALID_SPLITS:
+        df = load_cvb_split(split_name, splits_dir=splits_dir)
+        split_clips: dict[str, str] = {}
+        for row in df.to_dict(orient="records"):
+            clip_id = str(row["clip_id"])
+            if not clip_id.strip():
+                raise ValueError(f"clip_id vazio encontrado no split '{split_name}'.")
+            row_split = str(row["split"])
+            if row_split != split_name:
+                raise ValueError(
+                    f"Coluna 'split' inválida no CSV '{split_name}': "
+                    f"esperado '{split_name}', encontrado '{row_split}' ({clip_id})."
+                )
+            if clip_id in split_clips:
+                raise ValueError(f"clip_id duplicado no split '{split_name}': {clip_id}")
+            if clip_id in owner_by_clip:
+                raise ValueError(
+                    f"Sobreposição/vazamento de clip_id entre splits "
+                    f"'{owner_by_clip[clip_id]}' e '{split_name}': {clip_id}"
+                )
+            owner_by_clip[clip_id] = split_name
+            split_clips[clip_id] = str(row["beh_code"])
+        beh_code_by_split[split_name] = split_clips
+
+    return beh_code_by_split
+
+
+def _resolve_selected_clips(
+    beh_code_by_split: Mapping[str, Mapping[str, str]],
+    selected_clips_by_split: Mapping[str, Sequence[str]] | None,
+) -> dict[str, list[str]]:
+    """Valida e ordena os ``clip_id`` selecionados respeitando os splits congelados."""
+    if selected_clips_by_split is None:
+        return {split_name: sorted(beh_code_by_split[split_name]) for split_name in VALID_SPLITS}
+
+    if not isinstance(selected_clips_by_split, Mapping):
+        raise ValueError("Parâmetro 'selected_clips_by_split' deve ser um mapeamento por split.")
+
+    unknown_splits = sorted(set(selected_clips_by_split) - set(VALID_SPLITS))
+    if unknown_splits:
+        raise ValueError(
+            "Splits inválidos em 'selected_clips_by_split': " + ", ".join(unknown_splits)
+        )
+
+    owner_by_clip = {
+        clip_id: split_name
+        for split_name in VALID_SPLITS
+        for clip_id in beh_code_by_split[split_name]
+    }
+    resolved: dict[str, list[str]] = {}
+    for split_name in VALID_SPLITS:
+        raw_clips = selected_clips_by_split.get(split_name, ())
+        if isinstance(raw_clips, (str, bytes)) or not isinstance(raw_clips, Sequence):
+            raise ValueError(
+                f"Lista de clipes inválida para split '{split_name}' em 'selected_clips_by_split'."
+            )
+
+        seen: set[str] = set()
+        for item in raw_clips:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"clip_id inválido em 'selected_clips_by_split[{split_name}]'.")
+            if item in seen:
+                raise ValueError(
+                    f"clip_id duplicado em 'selected_clips_by_split[{split_name}]': {item}"
+                )
+            if item not in beh_code_by_split[split_name]:
+                if item in owner_by_clip:
+                    raise ValueError(
+                        f"Violação de isolamento de split: clipe '{item}' pertence ao split "
+                        f"'{owner_by_clip[item]}', não a '{split_name}'."
+                    )
+                raise ValueError(f"Clipe '{item}' não pertence ao split congelado '{split_name}'.")
+            seen.add(item)
+        resolved[split_name] = sorted(seen)
+
+    return resolved
+
+
+def _load_clip_coco_payload(
+    cvb_path: Path,
+    clip_id: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int]]:
+    """Lê ``instances_default.json`` de um clipe em modo somente leitura e valida sua estrutura."""
+    json_path = cvb_path / "annotations" / clip_id / "annotations" / "instances_default.json"
+    if not json_path.is_file():
+        raise FileNotFoundError(
+            f"Arquivo instances_default.json ausente para o clipe '{clip_id}': {json_path}"
+        )
+
+    try:
+        with json_path.open("r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+        raise ValueError(
+            f"JSON inválido em instances_default.json para o clipe '{clip_id}': {json_path}"
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise ValueError(f"Estrutura JSON inválida em instances_default.json para '{clip_id}'.")
+
+    categories = payload.get("categories")
+    if not isinstance(categories, list):
+        raise ValueError(f"Campo 'categories' inválido em instances_default.json para '{clip_id}'.")
+
+    cow_category_ids = {
+        cat["id"]
+        for cat in categories
+        if isinstance(cat, dict)
+        and cat.get("name") == YOLO_CLASS_NAME
+        and not isinstance(cat.get("id"), bool)
+        and isinstance(cat.get("id"), int)
+    }
+    if not cow_category_ids:
+        raise ValueError(
+            f"Categoria '{YOLO_CLASS_NAME}' ausente em instances_default.json para '{clip_id}'."
+        )
+
+    images = payload.get("images")
+    annotations = payload.get("annotations")
+    if not isinstance(images, list):
+        raise ValueError(f"Campo 'images' inválido em instances_default.json para '{clip_id}'.")
+    if not isinstance(annotations, list):
+        raise ValueError(
+            f"Campo 'annotations' inválido em instances_default.json para '{clip_id}'."
+        )
+
+    return images, annotations, cow_category_ids
+
+
+def _index_selected_annotations(
+    selected_images: Sequence[dict[str, Any]],
+    annotations: Sequence[dict[str, Any]],
+    clip_id: str,
+) -> dict[int, list[dict[str, Any]]]:
+    """Agrupa anotações COCO por ``image_id`` apenas para os quadros subamostrados."""
+    anns_by_image_id: dict[int, list[dict[str, Any]]] = {}
+    for img_rec in selected_images:
+        img_id = img_rec.get("id")
+        if isinstance(img_id, bool) or not isinstance(img_id, int):
+            raise ValueError(
+                f"Registro de imagem sem 'id' inteiro válido no clipe '{clip_id}': {img_rec!r}"
+            )
+        if img_id in anns_by_image_id:
+            raise ValueError(
+                f"Campo 'id' de imagem duplicado nos quadros selecionados de '{clip_id}': {img_id}"
+            )
+        anns_by_image_id[img_id] = []
+
+    for ann in annotations:
+        if not isinstance(ann, dict):
+            raise ValueError(f"Anotação COCO inválida no clipe '{clip_id}': {ann!r}")
+        ann_img_id = ann.get("image_id")
+        if (
+            not isinstance(ann_img_id, bool)
+            and isinstance(ann_img_id, int)
+            and ann_img_id in anns_by_image_id
+        ):
+            anns_by_image_id[ann_img_id].append(ann)
+
+    return anns_by_image_id
+
+
+def _process_clip(
+    cvb_path: Path,
+    images_split_dir: Path,
+    labels_split_dir: Path,
+    clip_id: str,
+    *,
+    stride: int,
+    max_side: int,
+    jpeg_quality: int,
+) -> dict[str, int]:
+    """Processa um clipe CVB em passada única gerando imagens 640px e labels YOLO."""
+    images, annotations, cow_category_ids = _load_clip_coco_payload(cvb_path, clip_id)
+    selected_images = select_subsampled_frames(images, stride=stride)
+    anns_by_image_id = _index_selected_annotations(selected_images, annotations, clip_id)
+
+    clip_raw_dir = cvb_path / "raw_frames" / clip_id
+    seen_stems: set[str] = set()
+    stats = {
+        "raw_frames": len(images),
+        "sampled_frames": len(selected_images),
+        "boxes": 0,
+        "clamped_boxes": 0,
+        "dropped_degenerate_boxes": 0,
+        "empty_label_frames": 0,
+    }
+
+    for img_rec in selected_images:
+        basename = PurePosixPath(str(img_rec["file_name"]).replace("\\", "/")).name
+        frame_stem = PurePosixPath(basename).stem
+        if not frame_stem or frame_stem in seen_stems:
+            raise ValueError(
+                f"Stem de quadro inválido ou duplicado no clipe '{clip_id}': {basename!r}"
+            )
+        seen_stems.add(frame_stem)
+
+        source_path = clip_raw_dir / basename
+        if not source_path.is_file():
+            raise FileNotFoundError(
+                f"Quadro bruto selecionado não encontrado para '{clip_id}': {source_path}"
+            )
+
+        raw_w = img_rec.get("width")
+        raw_h = img_rec.get("height")
+        if raw_w is None or raw_h is None:
+            with Image.open(source_path) as src_img:
+                raw_w, raw_h = src_img.size
+
+        yolo_lines, clamped, dropped = convert_frame_annotations_to_yolo(
+            anns_by_image_id[img_rec["id"]],
+            raw_w,
+            raw_h,
+            cow_category_ids=cow_category_ids,
+        )
+
+        out_stem = f"{clip_id}__{frame_stem}"
+        resize_frame(
+            source_path,
+            images_split_dir / f"{out_stem}.jpg",
+            max_side=max_side,
+            jpeg_quality=jpeg_quality,
+        )
+
+        label_payload = ("\n".join(yolo_lines) + "\n") if yolo_lines else ""
+        with (labels_split_dir / f"{out_stem}.txt").open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(label_payload)
+
+        stats["boxes"] += len(yolo_lines)
+        stats["clamped_boxes"] += clamped
+        stats["dropped_degenerate_boxes"] += dropped
+        if not yolo_lines:
+            stats["empty_label_frames"] += 1
+
+    return stats
+
+
+def preprocess_cvb_dataset(
+    cvb_dir: Path | str,
+    output_dir: Path | str,
+    *,
+    splits_dir: Path | str = DEFAULT_SPLITS_DIR,
+    stride: int = DEFAULT_STRIDE,
+    max_side: int = DEFAULT_MAX_SIDE,
+    jpeg_quality: int = DEFAULT_JPEG_QUALITY,
+    seed: int = DEFAULT_SEED,
+    selected_clips_by_split: Mapping[str, Sequence[str]] | None = None,
+    contingency_applied: bool = False,
+    contingency_note: str | None = None,
+) -> dict[str, Any]:
+    """Pré-processa o CVB em passada única somente leitura para formato YOLO (ADR-0004/0005)."""
+    _validate_int_param(stride, "stride", min_value=1)
+    _validate_int_param(max_side, "max_side", min_value=1)
+    _validate_int_param(jpeg_quality, "jpeg_quality", min_value=1, max_value=100)
+    _validate_int_param(seed, "seed", min_value=0)
+    if not isinstance(contingency_applied, bool):
+        raise ValueError(
+            f"Parâmetro 'contingency_applied' inválido: {contingency_applied!r}. Deve ser bool."
+        )
+    if contingency_note is not None and not isinstance(contingency_note, str):
+        raise ValueError(
+            f"Parâmetro 'contingency_note' inválido: {contingency_note!r}. Deve ser str ou None."
+        )
+
+    cvb_path = Path(cvb_dir)
+    out_path = Path(output_dir)
+    _validate_output_outside_cvb(cvb_path, out_path)
+    if not cvb_path.is_dir():
+        raise FileNotFoundError(f"Diretório raiz do CVB não encontrado: {cvb_path}")
+
+    set_seed(seed)
+
+    beh_code_by_split = _load_and_validate_cvb_splits(splits_dir)
+    clips_to_process = _resolve_selected_clips(beh_code_by_split, selected_clips_by_split)
+
+    write_data_yaml(out_path)
+
+    split_summaries: dict[str, dict[str, Any]] = {}
+    totals = {
+        "boxes": 0,
+        "clamped_boxes": 0,
+        "clips": 0,
+        "dropped_degenerate_boxes": 0,
+        "empty_label_frames": 0,
+        "raw_frames": 0,
+        "sampled_frames": 0,
+    }
+
+    for split_name in VALID_SPLITS:
+        images_split_dir = out_path / "images" / split_name
+        labels_split_dir = out_path / "labels" / split_name
+        images_split_dir.mkdir(parents=True, exist_ok=True)
+        labels_split_dir.mkdir(parents=True, exist_ok=True)
+
+        clip_ids = clips_to_process[split_name]
+        beh_counts = Counter(beh_code_by_split[split_name][clip_id] for clip_id in clip_ids)
+        split_stats = {
+            "beh_code_counts": {beh: int(beh_counts[beh]) for beh in sorted(beh_counts)},
+            "boxes": 0,
+            "clamped_boxes": 0,
+            "clip_ids": list(clip_ids),
+            "clips": len(clip_ids),
+            "dropped_degenerate_boxes": 0,
+            "empty_label_frames": 0,
+            "raw_frames": 0,
+            "sampled_frames": 0,
+        }
+
+        for clip_id in clip_ids:
+            clip_stats = _process_clip(
+                cvb_path,
+                images_split_dir,
+                labels_split_dir,
+                clip_id,
+                stride=stride,
+                max_side=max_side,
+                jpeg_quality=jpeg_quality,
+            )
+            for key, value in clip_stats.items():
+                split_stats[key] += value
+
+        for key in totals:
+            totals[key] += split_stats[key]
+
+        split_summaries[split_name] = split_stats
+
+    manifest: dict[str, Any] = {
+        "archive_path": None,
+        "archive_sha256": None,
+        "archive_size_bytes": None,
+        "contingency_applied": contingency_applied,
+        "contingency_note": contingency_note,
+        "data_yaml": "data.yaml",
+        "jpeg_quality": jpeg_quality,
+        "max_side": max_side,
+        "seed": seed,
+        "selected_clips_by_split": {
+            split_name: list(clips_to_process[split_name]) for split_name in VALID_SPLITS
+        },
+        "splits": split_summaries,
+        "stride": stride,
+        "totals": totals,
+        "yolo_class_id": YOLO_CLASS_ID,
+        "yolo_class_name": YOLO_CLASS_NAME,
+    }
+
+    manifest_path = out_path / "preprocessing_manifest.json"
+    manifest_payload = json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    with manifest_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(manifest_payload)
+
+    return manifest
