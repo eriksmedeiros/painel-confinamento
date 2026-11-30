@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import math
@@ -21,6 +22,9 @@ from PIL import Image
 from data.splits import DEFAULT_SEED, DEFAULT_SPLITS_DIR, VALID_SPLITS, load_cvb_split
 from train.seed import set_seed
 
+DEFAULT_CVB_DIR = Path("dados/CVB_dataset")
+DEFAULT_OUTPUT_DIR = Path("dados/derived/cvb_yolo_5fps_640")
+DEFAULT_ARCHIVE_PATH = Path("dados/derived/cvb_yolo_5fps_640.zip")
 DEFAULT_STRIDE = 6
 DEFAULT_MAX_SIDE = 640
 DEFAULT_JPEG_QUALITY = 85
@@ -1766,3 +1770,193 @@ def validate_yolo_dataset(
         "archive_size_bytes": archive_size_bytes,
         "archive_sha256": archive_sha256,
     }
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """Constrói parser CLI para pré-processamento local e empacotamento do CVB."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Pré-processa o dataset CVB em passada única (5 fps, 640 px, formato YOLO) "
+            "e gera pacote .zip híbrido pronto para Colab/Kaggle."
+        ),
+    )
+    parser.add_argument(
+        "--cvb-dir",
+        type=Path,
+        default=DEFAULT_CVB_DIR,
+        help=f"Diretório raiz do dataset CVB (padrão: {DEFAULT_CVB_DIR.as_posix()}).",
+    )
+    parser.add_argument(
+        "--splits-dir",
+        type=Path,
+        default=DEFAULT_SPLITS_DIR,
+        help=f"Diretório dos splits congelados (padrão: {DEFAULT_SPLITS_DIR.as_posix()}).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR,
+        help=f"Diretório derivado de saída YOLO (padrão: {DEFAULT_OUTPUT_DIR.as_posix()}).",
+    )
+    parser.add_argument(
+        "--archive-path",
+        type=Path,
+        default=DEFAULT_ARCHIVE_PATH,
+        help=f"Caminho do pacote .zip final (padrão: {DEFAULT_ARCHIVE_PATH.as_posix()}).",
+    )
+    parser.add_argument(
+        "--stride",
+        type=int,
+        default=DEFAULT_STRIDE,
+        help=f"Passo de subamostragem temporal em quadros (padrão: {DEFAULT_STRIDE}).",
+    )
+    parser.add_argument(
+        "--max-side",
+        type=int,
+        default=DEFAULT_MAX_SIDE,
+        help=f"Lado maior máximo das imagens JPEG em pixels (padrão: {DEFAULT_MAX_SIDE}).",
+    )
+    parser.add_argument(
+        "--jpeg-quality",
+        type=int,
+        default=DEFAULT_JPEG_QUALITY,
+        help=f"Qualidade JPEG de 1 a 100 (padrão: {DEFAULT_JPEG_QUALITY}).",
+    )
+    parser.add_argument(
+        "--max-archive-bytes",
+        type=int,
+        default=DEFAULT_MAX_ARCHIVE_BYTES,
+        help=f"Teto máximo do pacote .zip em bytes (padrão: {DEFAULT_MAX_ARCHIVE_BYTES}).",
+    )
+    parser.add_argument(
+        "--max-clips",
+        type=int,
+        default=None,
+        help="Limite máximo opcional de clipes para subconjunto estratificado proativo.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help=f"Seed determinística (padrão: {DEFAULT_SEED}).",
+    )
+    return parser
+
+
+def _format_cli_summary(
+    manifest: Mapping[str, Any],
+    *,
+    max_archive_bytes: int,
+) -> str:
+    """Formata resumo legível em PT-BR das estatísticas e do pacote final do CVB."""
+    splits = manifest["splits"]
+    totals = manifest["totals"]
+    archive_size_bytes = manifest.get("archive_size_bytes")
+    archive_size_mb = (
+        f"{archive_size_bytes / (1024 * 1024):.2f} MB"
+        if isinstance(archive_size_bytes, int)
+        else "N/A"
+    )
+    max_archive_mb = max_archive_bytes / (1024 * 1024)
+    contingency_applied = bool(manifest.get("contingency_applied", False))
+    contingency_note = manifest.get("contingency_note")
+
+    lines = [
+        "=== Pré-processamento local do CVB (YOLO) ===",
+        "Splits:",
+    ]
+    for split_name in VALID_SPLITS:
+        split_stats = splits[split_name]
+        lines.append(
+            f"  - {split_name}: clipes={split_stats['clips']}, "
+            f"quadros={split_stats['sampled_frames']}, "
+            f"caixas={split_stats['boxes']}, "
+            f"quadros_vazios={split_stats['empty_label_frames']}"
+        )
+
+    lines.extend(
+        [
+            "Totais:",
+            f"  - clipes: {totals['clips']}",
+            f"  - quadros_brutos: {totals['raw_frames']}",
+            f"  - quadros_amostrados: {totals['sampled_frames']}",
+            f"  - caixas: {totals['boxes']}",
+            f"  - caixas_clampadas: {totals['clamped_boxes']}",
+            f"  - caixas_degeneradas_descartadas: {totals['dropped_degenerate_boxes']}",
+            f"  - quadros_vazios: {totals['empty_label_frames']}",
+            "Pacote:",
+            f"  - arquivo: {manifest.get('archive_path')}",
+            f"  - tamanho: {archive_size_bytes} bytes ({archive_size_mb})",
+            f"  - teto_maximo: {max_archive_bytes} bytes ({max_archive_mb:.2f} MB)",
+            f"  - sha256: {manifest.get('archive_sha256')}",
+            f"  - contingencia_ativa (contingency_applied): {contingency_applied}",
+        ]
+    )
+    if contingency_note:
+        lines.append(f"  - nota_contingencia: {contingency_note}")
+
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Ponto de entrada CLI do pré-processamento CVB (`python -m data.preprocess_cvb`)."""
+    args = _build_arg_parser().parse_args(argv)
+    _validate_int_param(args.max_archive_bytes, "max_archive_bytes", min_value=1)
+
+    selected_clips: dict[str, list[str]] | None = None
+    contingency_applied = False
+    contingency_note: str | None = None
+
+    if args.max_clips is not None:
+        _validate_int_param(args.max_clips, "max_clips", min_value=1)
+        _validate_int_param(args.seed, "seed", min_value=0)
+        split_frames = _load_cvb_split_frames(args.splits_dir)
+        total_clips = sum(len(df) for df in split_frames.values())
+        if args.max_clips < total_clips:
+            selected_clips = select_stratified_clip_subset(
+                split_frames,
+                target_total=args.max_clips,
+                seed=args.seed,
+            )
+            contingency_applied = True
+            contingency_note = (
+                f"Contingência estratificada proativa acionada via --max-clips={args.max_clips}: "
+                f"subconjunto reduzido de {total_clips} para {args.max_clips} clipes "
+                f"(seed={args.seed}) preservando splits congelados."
+            )
+
+    preprocess_cvb_dataset(
+        args.cvb_dir,
+        args.output_dir,
+        splits_dir=args.splits_dir,
+        stride=args.stride,
+        max_side=args.max_side,
+        jpeg_quality=args.jpeg_quality,
+        seed=args.seed,
+        selected_clips_by_split=selected_clips,
+        contingency_applied=contingency_applied,
+        contingency_note=contingency_note,
+    )
+
+    manifest = package_yolo_dataset(
+        args.output_dir,
+        args.archive_path,
+        max_archive_bytes=args.max_archive_bytes,
+        splits_dir=args.splits_dir,
+        contingency_clips=DEFAULT_CONTINGENCY_CLIPS,
+        max_clips=args.max_clips,
+        seed=args.seed,
+    )
+
+    validate_yolo_dataset(
+        args.output_dir,
+        archive_path=args.archive_path,
+        max_archive_bytes=args.max_archive_bytes,
+    )
+
+    print(_format_cli_summary(manifest, max_archive_bytes=args.max_archive_bytes))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

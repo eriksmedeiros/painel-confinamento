@@ -6,6 +6,8 @@ import json
 import math
 import re
 import shutil
+import subprocess
+import sys
 import zipfile
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
@@ -16,16 +18,21 @@ from PIL import Image
 
 from data.preprocess_cvb import (
     DATA_YAML_CONTENT,
+    DEFAULT_ARCHIVE_PATH,
     DEFAULT_CONTINGENCY_CLIPS,
+    DEFAULT_CVB_DIR,
     DEFAULT_JPEG_QUALITY,
     DEFAULT_MAX_ARCHIVE_BYTES,
     DEFAULT_MAX_SIDE,
+    DEFAULT_OUTPUT_DIR,
     DEFAULT_STRIDE,
     YOLO_CLASS_ID,
     YOLO_CLASS_NAME,
     YoloBoxConversion,
+    _build_arg_parser,
     coco_bbox_to_yolo,
     convert_frame_annotations_to_yolo,
+    main,
     package_yolo_dataset,
     preprocess_cvb_dataset,
     resize_frame,
@@ -35,7 +42,7 @@ from data.preprocess_cvb import (
     validate_yolo_label_line,
     write_data_yaml,
 )
-from data.splits import CVB_COLUMNS, VALID_SPLITS, load_cvb_split
+from data.splits import CVB_COLUMNS, DEFAULT_SEED, DEFAULT_SPLITS_DIR, VALID_SPLITS, load_cvb_split
 
 
 def _make_coco_images(num_frames: int, prefix: str = "") -> list[dict[str, object]]:
@@ -1353,13 +1360,12 @@ def _build_rich_cvb_clip(
     )
 
 
-def _create_multi_clip_packaging_fixture(
+def _create_multi_clip_raw_fixture(
     root: Path,
-) -> tuple[Path, Path, Path, dict[str, list[str]]]:
-    """Cria dataset derivado com 12 clipes (train=6, val=3, test=3) e 2 beh_codes por split."""
+) -> tuple[Path, Path, dict[str, list[str]]]:
+    """Cria CVB bruto sintético com 12 clipes (train=6, val=3, test=3) e 2 beh_codes/split."""
     cvb_dir = root / "cvb_raw"
     splits_dir = root / "splits"
-    derived_dir = root / "derived_yolo"
 
     clip_specs = [
         # (split, idx, beh_code, num_frames, frame1_boxes, frame7_boxes)
@@ -1410,6 +1416,15 @@ def _create_multi_clip_packaging_fixture(
         clips_by_split[split_name].append(clip_id)
 
     _write_synthetic_cvb_splits(splits_dir, rows_by_split)
+    return cvb_dir, splits_dir, clips_by_split
+
+
+def _create_multi_clip_packaging_fixture(
+    root: Path,
+) -> tuple[Path, Path, Path, dict[str, list[str]]]:
+    """Cria dataset derivado com 12 clipes (train=6, val=3, test=3) e 2 beh_codes por split."""
+    cvb_dir, splits_dir, clips_by_split = _create_multi_clip_raw_fixture(root)
+    derived_dir = root / "derived_yolo"
     preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir, seed=42)
     return cvb_dir, splits_dir, derived_dir, clips_by_split
 
@@ -2258,3 +2273,213 @@ def test_validate_yolo_dataset_rejects_zip_contract_violations(tmp_path: Path) -
     )
     with pytest.raises(ValueError, match="data.yaml"):
         validate_yolo_dataset(derived_dir, archive_path=mismatched_yaml_zip)
+
+
+def test_cli_arg_parser_defaults() -> None:
+    assert DEFAULT_CVB_DIR == Path("dados/CVB_dataset")
+    assert DEFAULT_OUTPUT_DIR == Path("dados/derived/cvb_yolo_5fps_640")
+    assert DEFAULT_ARCHIVE_PATH == Path("dados/derived/cvb_yolo_5fps_640.zip")
+
+    args = _build_arg_parser().parse_args([])
+    assert args.cvb_dir == Path("dados/CVB_dataset")
+    assert args.splits_dir == DEFAULT_SPLITS_DIR
+    assert args.output_dir == Path("dados/derived/cvb_yolo_5fps_640")
+    assert args.archive_path == Path("dados/derived/cvb_yolo_5fps_640.zip")
+    assert args.stride == DEFAULT_STRIDE
+    assert args.max_side == DEFAULT_MAX_SIDE
+    assert args.jpeg_quality == DEFAULT_JPEG_QUALITY
+    assert args.max_archive_bytes == DEFAULT_MAX_ARCHIVE_BYTES
+    assert args.max_clips is None
+    assert args.seed == DEFAULT_SEED
+
+
+def test_cli_main_end_to_end_synthetic_dataset(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+    output_dir = tmp_path / "derived_cli"
+    archive_path = tmp_path / "cvb_cli.zip"
+
+    exit_code = main(
+        [
+            "--cvb-dir",
+            str(cvb_dir),
+            "--splits-dir",
+            str(splits_dir),
+            "--output-dir",
+            str(output_dir),
+            "--archive-path",
+            str(archive_path),
+            "--stride",
+            "6",
+            "--max-side",
+            "640",
+            "--jpeg-quality",
+            "85",
+            "--max-archive-bytes",
+            str(DEFAULT_MAX_ARCHIVE_BYTES),
+            "--seed",
+            "42",
+        ]
+    )
+
+    assert exit_code == 0
+    summary = validate_yolo_dataset(
+        output_dir,
+        archive_path=archive_path,
+        max_archive_bytes=DEFAULT_MAX_ARCHIVE_BYTES,
+    )
+    assert summary["valid"] is True
+
+    manifest = json.loads((output_dir / "preprocessing_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["contingency_applied"] is False
+    assert manifest["contingency_note"] is None
+    assert manifest["totals"] == {
+        "boxes": 6,
+        "clamped_boxes": 3,
+        "clips": 4,
+        "dropped_degenerate_boxes": 2,
+        "empty_label_frames": 3,
+        "raw_frames": 33,
+        "sampled_frames": 7,
+    }
+
+    stdout = capsys.readouterr().out
+    assert "train" in stdout
+    assert "val" in stdout
+    assert "test" in stdout
+    assert str(manifest["archive_size_bytes"]) in stdout
+    assert manifest["archive_sha256"] in stdout
+    assert "False" in stdout
+    assert "33" in stdout
+    assert "7" in stdout
+    assert "6" in stdout
+
+
+def test_cli_main_with_max_clips_proactive_contingency(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cvb_dir, splits_dir, _ = _create_multi_clip_raw_fixture(tmp_path)
+    output_dir = tmp_path / "derived_max_clips"
+    archive_path = tmp_path / "cvb_max_clips.zip"
+
+    split_dfs = {s: load_cvb_split(s, splits_dir=splits_dir) for s in VALID_SPLITS}
+    expected_selected = select_stratified_clip_subset(split_dfs, target_total=8, seed=7)
+
+    exit_code = main(
+        [
+            "--cvb-dir",
+            str(cvb_dir),
+            "--splits-dir",
+            str(splits_dir),
+            "--output-dir",
+            str(output_dir),
+            "--archive-path",
+            str(archive_path),
+            "--max-clips",
+            "8",
+            "--seed",
+            "7",
+        ]
+    )
+
+    assert exit_code == 0
+    validate_yolo_dataset(output_dir, archive_path=archive_path)
+
+    manifest = json.loads((output_dir / "preprocessing_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["contingency_applied"] is True
+    assert manifest["contingency_note"] is not None
+    assert "max-clips" in manifest["contingency_note"]
+    assert "seed=7" in manifest["contingency_note"]
+    assert manifest["totals"]["clips"] == 8
+    assert manifest["selected_clips_by_split"] == expected_selected
+
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        zip_manifest = json.loads(zf.read("preprocessing_manifest.json").decode("utf-8"))
+        assert zip_manifest["contingency_applied"] is True
+        assert zip_manifest["totals"]["clips"] == 8
+        assert zip_manifest["selected_clips_by_split"] == expected_selected
+
+    stdout = capsys.readouterr().out
+    assert "True" in stdout
+    assert "8" in stdout
+    assert manifest["archive_sha256"] in stdout
+
+
+def test_cli_subprocess_help_lists_all_required_flags() -> None:
+    proc = subprocess.run(
+        [sys.executable, "-m", "data.preprocess_cvb", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0
+    required_flags = (
+        "--cvb-dir",
+        "--splits-dir",
+        "--output-dir",
+        "--archive-path",
+        "--stride",
+        "--max-side",
+        "--jpeg-quality",
+        "--max-archive-bytes",
+        "--max-clips",
+        "--seed",
+    )
+    for flag in required_flags:
+        assert flag in proc.stdout
+
+
+def test_cli_main_invalid_flags_raise_value_error(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+
+    with pytest.raises(ValueError, match="max_clips"):
+        main(
+            [
+                "--cvb-dir",
+                str(cvb_dir),
+                "--splits-dir",
+                str(splits_dir),
+                "--output-dir",
+                str(tmp_path / "out_bad_clips"),
+                "--archive-path",
+                str(tmp_path / "bad_clips.zip"),
+                "--max-clips",
+                "0",
+            ]
+        )
+
+    with pytest.raises(ValueError, match="max_archive_bytes"):
+        main(
+            [
+                "--cvb-dir",
+                str(cvb_dir),
+                "--splits-dir",
+                str(splits_dir),
+                "--output-dir",
+                str(tmp_path / "out_bad_bytes"),
+                "--archive-path",
+                str(tmp_path / "bad_bytes.zip"),
+                "--max-archive-bytes",
+                "50",
+            ]
+        )
+
+    with pytest.raises(ValueError, match="max_archive_bytes"):
+        main(
+            [
+                "--cvb-dir",
+                str(cvb_dir),
+                "--splits-dir",
+                str(splits_dir),
+                "--output-dir",
+                str(tmp_path / "out_zero_bytes"),
+                "--archive-path",
+                str(tmp_path / "zero_bytes.zip"),
+                "--max-archive-bytes",
+                "0",
+            ]
+        )
