@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from numbers import Real
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import pandas as pd
 from PIL import Image
 
 from data.splits import DEFAULT_SEED, DEFAULT_SPLITS_DIR, VALID_SPLITS, load_cvb_split
@@ -627,3 +629,172 @@ def preprocess_cvb_dataset(
         fh.write(manifest_payload)
 
     return manifest
+
+
+def _validate_splits_for_subset(
+    splits: Mapping[str, pd.DataFrame],
+) -> dict[str, dict[str, list[str]]]:
+    """Valida DataFrames de splits CVB e agrupa ``clip_id`` ordenados por ``beh_code``."""
+    if not isinstance(splits, Mapping):
+        raise ValueError("Parâmetro 'splits' deve ser um mapeamento com chaves train, val e test.")
+
+    expected_keys = set(VALID_SPLITS)
+    actual_keys = set(splits.keys())
+    if actual_keys != expected_keys:
+        raise ValueError(
+            "Parâmetro 'splits' deve conter exatamente as chaves "
+            f"{sorted(expected_keys)}; recebido {sorted(actual_keys)}."
+        )
+
+    clips_by_split_and_beh: dict[str, dict[str, list[str]]] = {}
+    owner_by_clip: dict[str, str] = {}
+
+    for split_name in VALID_SPLITS:
+        df = splits[split_name]
+        if not isinstance(df, pd.DataFrame) or df.empty:
+            raise ValueError(f"Split '{split_name}' deve ser um DataFrame não vazio.")
+
+        missing_cols = sorted({"clip_id", "beh_code"} - set(df.columns))
+        if missing_cols:
+            raise ValueError(
+                f"Colunas obrigatórias ausentes no split '{split_name}': " + ", ".join(missing_cols)
+            )
+
+        if df["clip_id"].isna().any() or df["beh_code"].isna().any():
+            raise ValueError(
+                f"Valores nulos encontrados em 'clip_id' ou 'beh_code' no split '{split_name}'."
+            )
+
+        seen_in_split: set[str] = set()
+        beh_groups: dict[str, list[str]] = {}
+        for raw_clip, raw_beh in zip(df["clip_id"].tolist(), df["beh_code"].tolist(), strict=True):
+            clip_id = str(raw_clip)
+            beh_code = str(raw_beh)
+            if not clip_id.strip():
+                raise ValueError(f"clip_id vazio encontrado no split '{split_name}'.")
+            if not beh_code.strip():
+                raise ValueError(
+                    f"beh_code vazio encontrado para clip_id '{clip_id}' no split '{split_name}'."
+                )
+            if clip_id in seen_in_split:
+                raise ValueError(f"clip_id duplicado no split '{split_name}': {clip_id}")
+            if clip_id in owner_by_clip:
+                raise ValueError(
+                    f"Sobreposição/vazamento de clip_id entre splits "
+                    f"'{owner_by_clip[clip_id]}' e '{split_name}': {clip_id}"
+                )
+            seen_in_split.add(clip_id)
+            owner_by_clip[clip_id] = split_name
+            beh_groups.setdefault(beh_code, []).append(clip_id)
+
+        clips_by_split_and_beh[split_name] = {
+            beh: sorted(clips) for beh, clips in sorted(beh_groups.items())
+        }
+
+    return clips_by_split_and_beh
+
+
+def _allocate_largest_remainder(
+    capacities: Mapping[str, int],
+    mins: Mapping[str, int],
+    target: int,
+) -> dict[str, int]:
+    """Aloca cotas inteiras proporcionais pelo método dos maiores restos com pisos mínimos."""
+    keys = list(capacities.keys())
+    total_capacity = sum(capacities[k] for k in keys)
+    total_min = sum(mins[k] for k in keys)
+    if target < total_min or target > total_capacity:
+        raise ValueError(
+            f"Alvo de alocação inválido ({target}): "
+            f"deve estar entre {total_min} e {total_capacity}."
+        )
+
+    ideal = {k: target * (capacities[k] / total_capacity) for k in keys}
+    quotas = {k: max(mins[k], min(capacities[k], math.floor(ideal[k]))) for k in keys}
+    remainders = {k: ideal[k] - math.floor(ideal[k]) for k in keys}
+    key_order = {k: idx for idx, k in enumerate(keys)}
+
+    current_total = sum(quotas.values())
+    while current_total < target:
+        candidates = sorted(
+            (k for k in keys if quotas[k] < capacities[k]),
+            key=lambda k: (-remainders[k], key_order[k]),
+        )
+        for k in candidates:
+            if current_total == target:
+                break
+            quotas[k] += 1
+            current_total += 1
+
+    while current_total > target:
+        candidates = sorted(
+            (k for k in keys if quotas[k] > mins[k]),
+            key=lambda k: (remainders[k], -key_order[k]),
+        )
+        for k in candidates:
+            if current_total == target:
+                break
+            quotas[k] -= 1
+            current_total -= 1
+
+    return quotas
+
+
+def select_stratified_clip_subset(
+    splits: Mapping[str, pd.DataFrame],
+    target_total: int = DEFAULT_CONTINGENCY_CLIPS,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, list[str]]:
+    """Seleciona subconjunto estratificado determinístico preservando splits congelados."""
+    _validate_int_param(target_total, "target_total", min_value=1)
+    _validate_int_param(seed, "seed", min_value=0)
+    clips_by_split_and_beh = _validate_splits_for_subset(splits)
+
+    set_seed(seed)
+
+    split_capacities = {
+        split_name: sum(len(clips) for clips in clips_by_split_and_beh[split_name].values())
+        for split_name in VALID_SPLITS
+    }
+    total_available = sum(split_capacities.values())
+    if target_total >= total_available:
+        return {
+            split_name: sorted(
+                clip_id
+                for clips in clips_by_split_and_beh[split_name].values()
+                for clip_id in clips
+            )
+            for split_name in VALID_SPLITS
+        }
+
+    min_per_split = {
+        split_name: len(clips_by_split_and_beh[split_name]) for split_name in VALID_SPLITS
+    }
+    min_required = sum(min_per_split.values())
+    if target_total < min_required:
+        raise ValueError(
+            f"Parâmetro 'target_total' inválido ({target_total}): "
+            f"mínimo necessário para cobrir os estratos por split é {min_required}."
+        )
+
+    split_quotas = _allocate_largest_remainder(split_capacities, min_per_split, target_total)
+    rng = random.Random(seed)
+    selected_by_split: dict[str, list[str]] = {}
+
+    for split_name in VALID_SPLITS:
+        beh_map = clips_by_split_and_beh[split_name]
+        beh_capacities = {beh: len(clips) for beh, clips in beh_map.items()}
+        beh_mins = {beh: 1 for beh in beh_map}
+        beh_quotas = _allocate_largest_remainder(beh_capacities, beh_mins, split_quotas[split_name])
+
+        chosen: list[str] = []
+        for beh in sorted(beh_map):
+            sorted_clips = beh_map[beh]
+            quota = beh_quotas[beh]
+            if quota == len(sorted_clips):
+                chosen.extend(sorted_clips)
+            else:
+                chosen.extend(rng.sample(sorted_clips, quota))
+        selected_by_split[split_name] = sorted(chosen)
+
+    return selected_by_split

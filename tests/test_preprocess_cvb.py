@@ -25,10 +25,11 @@ from data.preprocess_cvb import (
     convert_frame_annotations_to_yolo,
     preprocess_cvb_dataset,
     resize_frame,
+    select_stratified_clip_subset,
     select_subsampled_frames,
     write_data_yaml,
 )
-from data.splits import CVB_COLUMNS, VALID_SPLITS
+from data.splits import CVB_COLUMNS, VALID_SPLITS, load_cvb_split
 
 
 def _make_coco_images(num_frames: int, prefix: str = "") -> list[dict[str, object]]:
@@ -1071,3 +1072,235 @@ def test_preprocess_cvb_dataset_invalid_json_raises(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="JSON"):
         preprocess_cvb_dataset(cvb_dir, tmp_path / "out", splits_dir=splits_dir)
+
+
+def _make_synthetic_split_dfs(
+    spec: dict[str, dict[str, int]],
+) -> dict[str, pd.DataFrame]:
+    """Cria DataFrames sintéticos de splits CVB a partir de contagens {split: {beh_code: n}}."""
+    counter = 1
+    result: dict[str, pd.DataFrame] = {}
+    for split_name, beh_counts in spec.items():
+        rows: list[dict[str, object]] = []
+        for beh_code, count in beh_counts.items():
+            for _ in range(count):
+                clip_id = f"{counter:04d}_cam1_20200322_000001_{beh_code}_ani1_ins1_cut_1"
+                rows.append(_make_split_row(clip_id, beh_code, 450, split_name))
+                counter += 1
+        result[split_name] = pd.DataFrame(rows, columns=list(CVB_COLUMNS))
+    return result
+
+
+def test_select_stratified_clip_subset_real_cvb_splits_reproducibility_and_strata() -> None:
+    splits = {split_name: load_cvb_split(split_name) for split_name in VALID_SPLITS}
+
+    first = select_stratified_clip_subset(
+        splits,
+        target_total=DEFAULT_CONTINGENCY_CLIPS,
+        seed=42,
+    )
+    second = select_stratified_clip_subset(
+        splits,
+        target_total=DEFAULT_CONTINGENCY_CLIPS,
+        seed=42,
+    )
+
+    assert first == second
+    assert tuple(first.keys()) == VALID_SPLITS
+    assert {split_name: len(first[split_name]) for split_name in VALID_SPLITS} == {
+        "train": 175,
+        "val": 37,
+        "test": 38,
+    }
+    assert sum(len(clips) for clips in first.values()) == 250
+
+    train_set = set(first["train"])
+    val_set = set(first["val"])
+    test_set = set(first["test"])
+    assert train_set.isdisjoint(val_set)
+    assert train_set.isdisjoint(test_set)
+    assert val_set.isdisjoint(test_set)
+
+    expected_strata = {f"beh{idx}" for idx in range(1, 10)}
+    for split_name in VALID_SPLITS:
+        selected = first[split_name]
+        assert selected == sorted(selected)
+        split_df = splits[split_name]
+        original_clips = set(split_df["clip_id"].astype(str))
+        assert set(selected).issubset(original_clips)
+
+        beh_map = dict(
+            zip(
+                split_df["clip_id"].astype(str),
+                split_df["beh_code"].astype(str),
+                strict=True,
+            )
+        )
+        selected_beh_counts: dict[str, int] = {}
+        for clip_id in selected:
+            beh = beh_map[clip_id]
+            selected_beh_counts[beh] = selected_beh_counts.get(beh, 0) + 1
+
+        assert set(selected_beh_counts.keys()) == expected_strata
+        assert all(count >= 1 for count in selected_beh_counts.values())
+        if split_name in ("val", "test"):
+            assert selected_beh_counts["beh9"] == 1
+
+
+def test_select_stratified_clip_subset_different_seeds_distinct_selections() -> None:
+    splits = _make_synthetic_split_dfs(
+        {
+            "train": {"beh1": 10, "beh2": 10},
+            "val": {"beh1": 5, "beh2": 5},
+            "test": {"beh1": 5, "beh2": 5},
+        }
+    )
+
+    sel_42_a = select_stratified_clip_subset(splits, target_total=16, seed=42)
+    sel_42_b = select_stratified_clip_subset(splits, target_total=16, seed=42)
+    sel_99 = select_stratified_clip_subset(splits, target_total=16, seed=99)
+
+    assert sel_42_a == sel_42_b
+    assert sel_42_a != sel_99
+    for selection in (sel_42_a, sel_99):
+        assert {s: len(selection[s]) for s in VALID_SPLITS} == {"train": 8, "val": 4, "test": 4}
+
+
+@pytest.mark.parametrize("target_total", [10, 50])
+def test_select_stratified_clip_subset_target_ge_total_returns_all_sorted(
+    target_total: int,
+) -> None:
+    splits = _make_synthetic_split_dfs(
+        {
+            "train": {"beh1": 3, "beh2": 3},
+            "val": {"beh1": 2},
+            "test": {"beh2": 2},
+        }
+    )
+    unsorted_splits = {
+        split_name: df.iloc[::-1].reset_index(drop=True) for split_name, df in splits.items()
+    }
+
+    selected = select_stratified_clip_subset(unsorted_splits, target_total=target_total, seed=42)
+
+    for split_name in VALID_SPLITS:
+        expected = sorted(splits[split_name]["clip_id"].astype(str).tolist())
+        assert selected[split_name] == expected
+
+
+def test_select_stratified_clip_subset_target_below_minimum_strata_raises() -> None:
+    splits = _make_synthetic_split_dfs(
+        {
+            "train": {"beh1": 4, "beh2": 4},
+            "val": {"beh1": 3, "beh2": 3},
+            "test": {"beh1": 2},
+        }
+    )
+    # Minimum feasible clips: train=2 + val=2 + test=1 = 5
+    with pytest.raises(ValueError, match="target_total|mínimo|minimo"):
+        select_stratified_clip_subset(splits, target_total=4, seed=42)
+
+
+def test_select_stratified_clip_subset_trimming_when_min_floor_exceeds_target() -> None:
+    splits = _make_synthetic_split_dfs(
+        {
+            "train": {"beh1": 40, "beh2": 1, "beh3": 1, "beh4": 1},
+            "val": {"beh1": 1, "beh2": 1},
+            "test": {"beh1": 1, "beh2": 1},
+        }
+    )
+
+    selected = select_stratified_clip_subset(splits, target_total=9, seed=42)
+
+    assert {s: len(selected[s]) for s in VALID_SPLITS} == {"train": 5, "val": 2, "test": 2}
+    train_beh_map = dict(
+        zip(
+            splits["train"]["clip_id"].astype(str),
+            splits["train"]["beh_code"].astype(str),
+            strict=True,
+        )
+    )
+    train_counts: dict[str, int] = {}
+    for clip_id in selected["train"]:
+        beh = train_beh_map[clip_id]
+        train_counts[beh] = train_counts.get(beh, 0) + 1
+    assert train_counts == {"beh1": 2, "beh2": 1, "beh3": 1, "beh4": 1}
+
+    tied_splits = _make_synthetic_split_dfs(
+        {
+            "train": {"beh1": 25, "beh2": 1, "beh3": 1},
+            "val": {"beh1": 25, "beh2": 1, "beh3": 1},
+            "test": {"beh1": 1, "beh2": 1},
+        }
+    )
+    tied_selected = select_stratified_clip_subset(tied_splits, target_total=9, seed=42)
+    assert sum(len(v) for v in tied_selected.values()) == 9
+    assert {s: len(tied_selected[s]) for s in VALID_SPLITS} == {"train": 4, "val": 3, "test": 2}
+
+
+def test_select_stratified_clip_subset_invalid_inputs_raise() -> None:
+    base_splits = _make_synthetic_split_dfs(
+        {
+            "train": {"beh1": 3},
+            "val": {"beh1": 2},
+            "test": {"beh1": 2},
+        }
+    )
+
+    with pytest.raises(ValueError):
+        select_stratified_clip_subset({"train": base_splits["train"], "val": base_splits["val"]})
+
+    with pytest.raises(ValueError):
+        select_stratified_clip_subset({**base_splits, "dev": base_splits["val"]})
+
+    with pytest.raises(ValueError):
+        select_stratified_clip_subset(["not", "a", "mapping"])  # type: ignore[arg-type]
+
+    empty_val = dict(base_splits)
+    empty_val["val"] = base_splits["val"].iloc[0:0].copy()
+    with pytest.raises(ValueError):
+        select_stratified_clip_subset(empty_val)
+
+    missing_col = dict(base_splits)
+    missing_col["test"] = base_splits["test"].drop(columns=["beh_code"])
+    with pytest.raises(ValueError):
+        select_stratified_clip_subset(missing_col)
+
+    blank_clip = dict(base_splits)
+    blank_clip["train"] = base_splits["train"].copy()
+    blank_clip["train"].loc[0, "clip_id"] = "   "
+    with pytest.raises(ValueError):
+        select_stratified_clip_subset(blank_clip)
+
+    nan_beh = dict(base_splits)
+    nan_beh["train"] = base_splits["train"].copy()
+    nan_beh["train"].loc[0, "beh_code"] = None
+    with pytest.raises(ValueError):
+        select_stratified_clip_subset(nan_beh)
+
+    overlap = {
+        "train": base_splits["train"].copy(),
+        "val": base_splits["val"].copy(),
+        "test": base_splits["test"].copy(),
+    }
+    overlap["val"].loc[0, "clip_id"] = overlap["train"].loc[0, "clip_id"]
+    with pytest.raises(ValueError, match="sobrepos|vazamento|overlap"):
+        select_stratified_clip_subset(overlap)
+
+    dup = {
+        "train": pd.concat(
+            [base_splits["train"], base_splits["train"].iloc[[0]]], ignore_index=True
+        ),
+        "val": base_splits["val"].copy(),
+        "test": base_splits["test"].copy(),
+    }
+    with pytest.raises(ValueError, match="duplic"):
+        select_stratified_clip_subset(dup)
+
+    for bad_target in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="target_total"):
+            select_stratified_clip_subset(base_splits, target_total=bad_target)  # type: ignore[arg-type]
+
+    for bad_seed in (-1, False, "42"):
+        with pytest.raises(ValueError, match="seed"):
+            select_stratified_clip_subset(base_splits, target_total=5, seed=bad_seed)  # type: ignore[arg-type]
