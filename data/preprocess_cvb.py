@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import zipfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -1251,3 +1252,517 @@ def package_yolo_dataset(
     _write_manifest(manifest_path, manifest)
 
     return manifest
+
+
+_INT_TOKEN_RE = re.compile(r"^[+-]?\d+$")
+_EXPECTED_DATA_YAML_PATHS = {
+    "path": ".",
+    "train": "images/train",
+    "val": "images/val",
+    "test": "images/test",
+}
+_REQUIRED_MANIFEST_FIELDS = (
+    "splits",
+    "totals",
+    "selected_clips_by_split",
+    "contingency_applied",
+)
+
+
+def validate_yolo_label_line(
+    line: str,
+    *,
+    file_path: Path | str = "<inline>",
+    line_number: int = 1,
+    allowed_class_ids: set[int] | None = None,
+    edge_epsilon: float = 1e-9,
+) -> tuple[int, float, float, float, float]:
+    """Valida uma linha de label YOLO e retorna ``(class_id, cx, cy, w, h)``."""
+    _validate_int_param(line_number, "line_number", min_value=1)
+    eps = _as_finite_float(edge_epsilon, "edge_epsilon")
+    if eps < 0.0:
+        raise ValueError(f"Parâmetro 'edge_epsilon' inválido: {edge_epsilon!r}. Deve ser >= 0.")
+
+    valid_classes = {YOLO_CLASS_ID} if allowed_class_ids is None else allowed_class_ids
+
+    def _error(reason: str) -> ValueError:
+        return ValueError(f"Label YOLO inválido em '{file_path}', linha {line_number}: {reason}")
+
+    tokens = line.strip().split()
+    if len(tokens) != 5:
+        raise _error(f"esperados exatamente 5 tokens, encontrados {len(tokens)}.")
+
+    raw_class = tokens[0]
+    if not _INT_TOKEN_RE.match(raw_class):
+        raise _error(f"class_id não inteiro ({raw_class!r}).")
+    class_id = int(raw_class)
+    if class_id not in valid_classes:
+        raise _error(f"class_id inválido ({class_id}): esperado {sorted(valid_classes)}.")
+
+    coords: list[float] = []
+    for coord_name, raw_token in zip(("cx", "cy", "w", "h"), tokens[1:], strict=True):
+        if "_" in raw_token:
+            raise _error(f"coordenada '{coord_name}' não é float finito ({raw_token!r}).")
+        try:
+            value = float(raw_token)
+        except ValueError as exc:
+            raise _error(f"coordenada '{coord_name}' não é float finito ({raw_token!r}).") from exc
+        if not math.isfinite(value):
+            raise _error(f"coordenada '{coord_name}' não é float finito ({raw_token!r}).")
+        coords.append(value)
+
+    cx, cy, w, h = coords
+
+    for name, value in (("cx", cx), ("cy", cy)):
+        if value < 0.0 or value > 1.0:
+            raise _error(f"coordenada '{name}' fora de [0, 1] ({value}).")
+
+    for name, value in (("w", w), ("h", h)):
+        if value <= 0.0:
+            raise _error(f"dimensão '{name}' deve ser > 0 ({name}={value}).")
+        if value > 1.0:
+            raise _error(f"dimensão '{name}' fora de (0, 1] ({name}={value}).")
+
+    left = cx - w / 2.0
+    right = cx + w / 2.0
+    top = cy - h / 2.0
+    bottom = cy + h / 2.0
+    if left < -eps:
+        raise _error(f"borda esquerda cx - w/2 < 0 ({left}).")
+    if right > 1.0 + eps:
+        raise _error(f"borda direita cx + w/2 > 1 ({right}).")
+    if top < -eps:
+        raise _error(f"borda superior cy - h/2 < 0 ({top}).")
+    if bottom > 1.0 + eps:
+        raise _error(f"borda inferior cy + h/2 > 1 ({bottom}).")
+
+    return class_id, cx, cy, w, h
+
+
+def _validate_data_yaml_file(data_yaml_path: Path, violations: list[str]) -> bytes | None:
+    """Valida ``data.yaml`` sem depender de PyYAML e retorna os bytes lidos se existir."""
+    if not data_yaml_path.is_file():
+        violations.append(f"Arquivo obrigatório ausente: {data_yaml_path}")
+        return None
+
+    raw_bytes = data_yaml_path.read_bytes()
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        violations.append(f"data.yaml não é UTF-8 válido ({data_yaml_path}): {exc}")
+        return raw_bytes
+
+    if "\r" in text:
+        violations.append(
+            f"data.yaml contém quebras de linha CR/CRLF (esperado apenas LF): {data_yaml_path}"
+        )
+
+    parsed_top: dict[str, str] = {}
+    parsed_names: dict[str, str] = {}
+    in_names_section = False
+
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        is_indented = len(raw_line) > len(raw_line.lstrip(" "))
+        if not is_indented:
+            in_names_section = False
+            if ":" not in raw_line:
+                violations.append(f"data.yaml inválido na linha {line_no}: {raw_line!r}")
+                continue
+            key, val = raw_line.split(":", 1)
+            key = key.strip()
+            val = val.strip()
+            if key == "names" and val == "":
+                in_names_section = True
+            else:
+                parsed_top[key] = val
+        elif in_names_section:
+            if ":" not in stripped:
+                violations.append(f"data.yaml seção 'names' inválida na linha {line_no}.")
+                continue
+            cls_id, cls_name = stripped.split(":", 1)
+            parsed_names[cls_id.strip()] = cls_name.strip()
+        else:
+            violations.append(f"data.yaml indentação inesperada na linha {line_no}: {raw_line!r}")
+
+    for key, expected_val in _EXPECTED_DATA_YAML_PATHS.items():
+        actual_val = parsed_top.get(key)
+        if actual_val is None:
+            violations.append(f"data.yaml sem chave obrigatória '{key}'.")
+        elif "\\" in actual_val or actual_val != expected_val:
+            violations.append(
+                f"data.yaml chave '{key}' inválida: esperado {expected_val!r}, "
+                f"encontrado {actual_val!r}."
+            )
+
+    expected_names = {str(YOLO_CLASS_ID): YOLO_CLASS_NAME}
+    if parsed_names != expected_names:
+        violations.append(
+            f"data.yaml seção 'names' inválida: esperado {expected_names!r}, "
+            f"encontrado {parsed_names!r}."
+        )
+
+    return raw_bytes
+
+
+def _validate_manifest_file(
+    manifest_path: Path,
+    violations: list[str],
+) -> dict[str, Any] | None:
+    """Valida ``preprocessing_manifest.json`` e seus campos obrigatórios."""
+    if not manifest_path.is_file():
+        violations.append(f"Arquivo obrigatório ausente: {manifest_path}")
+        return None
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+        violations.append(f"preprocessing_manifest.json inválido ({manifest_path}): {exc}")
+        return None
+
+    if not isinstance(manifest, dict):
+        violations.append(f"preprocessing_manifest.json deve ser um objeto JSON: {manifest_path}")
+        return None
+
+    for field in _REQUIRED_MANIFEST_FIELDS:
+        if field not in manifest:
+            violations.append(f"preprocessing_manifest.json sem campo obrigatório '{field}'.")
+
+    for dict_field in ("splits", "totals", "selected_clips_by_split"):
+        if dict_field in manifest and not isinstance(manifest[dict_field], dict):
+            violations.append(
+                f"preprocessing_manifest.json campo '{dict_field}' deve ser objeto JSON."
+            )
+    if "contingency_applied" in manifest and not isinstance(manifest["contingency_applied"], bool):
+        violations.append(
+            "preprocessing_manifest.json campo 'contingency_applied' deve ser booleano."
+        )
+
+    return manifest
+
+
+def _validate_split_directory_files(
+    split_dir: Path,
+    split_name: str,
+    folder_name: str,
+    allowed_suffixes: set[str],
+    violations: list[str],
+) -> dict[str, Path]:
+    """Valida arquivos dentro de ``images/{split}`` ou ``labels/{split}``."""
+    if not split_dir.is_dir():
+        violations.append(f"Diretório obrigatório ausente: {split_dir}")
+        return {}
+
+    by_stem: dict[str, Path] = {}
+    for entry in sorted(split_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_dir():
+            violations.append(
+                f"Subdiretório inesperado em {folder_name}/{split_name}: {entry.name}"
+            )
+            continue
+        if not entry.is_file():
+            violations.append(
+                f"Entrada inesperada (não arquivo) em {folder_name}/{split_name}: {entry.name}"
+            )
+            continue
+        if entry.suffix.lower() not in allowed_suffixes:
+            violations.append(
+                f"Extensão inesperada em {folder_name}/{split_name}: {entry.name} "
+                f"(esperado {sorted(allowed_suffixes)})."
+            )
+            continue
+
+        stem = entry.stem
+        if "__" not in stem:
+            violations.append(
+                f"Stem inválido em {folder_name}/{split_name}: {entry.name} "
+                "(esperado '<clip_id>__<frame_stem>')."
+            )
+        else:
+            clip_id, frame_stem = stem.rsplit("__", 1)
+            if not clip_id.strip() or not frame_stem.strip():
+                violations.append(
+                    f"Stem inválido em {folder_name}/{split_name}: {entry.name} "
+                    "(clip_id ou frame_stem vazio)."
+                )
+
+        if stem in by_stem:
+            violations.append(f"Stem duplicado em {folder_name}/{split_name}: {stem!r}")
+            continue
+        by_stem[stem] = entry
+
+    return by_stem
+
+
+def _validate_split_contents(
+    dataset_path: Path,
+    split_name: str,
+    violations: list[str],
+) -> tuple[dict[str, int], set[str], set[str]]:
+    """Valida paridade imagem-label, linhas YOLO e coleta clipes de um split."""
+    img_by_stem = _validate_split_directory_files(
+        dataset_path / "images" / split_name,
+        split_name,
+        "images",
+        {".jpg", ".jpeg"},
+        violations,
+    )
+    lbl_by_stem = _validate_split_directory_files(
+        dataset_path / "labels" / split_name,
+        split_name,
+        "labels",
+        {".txt"},
+        violations,
+    )
+
+    img_stems = set(img_by_stem)
+    lbl_stems = set(lbl_by_stem)
+    missing_labels = sorted(img_stems - lbl_stems)
+    orphan_labels = sorted(lbl_stems - img_stems)
+    if missing_labels:
+        violations.append(
+            f"Paridade imagem-label violada no split '{split_name}': "
+            f"labels ausentes para {missing_labels[:5]}"
+            + (f" (+{len(missing_labels) - 5})" if len(missing_labels) > 5 else "")
+        )
+    if orphan_labels:
+        violations.append(
+            f"Paridade imagem-label violada no split '{split_name}': "
+            f"labels órfãs sem imagem para {orphan_labels[:5]}"
+            + (f" (+{len(orphan_labels) - 5})" if len(orphan_labels) > 5 else "")
+        )
+
+    boxes = 0
+    empty_label_frames = 0
+    for lbl_path in lbl_by_stem.values():
+        raw_bytes = lbl_path.read_bytes()
+        if raw_bytes == b"":
+            empty_label_frames += 1
+            continue
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            violations.append(f"Arquivo de label não é UTF-8 válido ({lbl_path}): {exc}")
+            continue
+
+        for line_no, raw_line in enumerate(text.splitlines(), start=1):
+            try:
+                validate_yolo_label_line(raw_line, file_path=lbl_path, line_number=line_no)
+                boxes += 1
+            except ValueError as exc:
+                violations.append(str(exc))
+
+    clips_in_split = {
+        stem.rsplit("__", 1)[0]
+        for stem in (img_stems | lbl_stems)
+        if "__" in stem and stem.rsplit("__", 1)[0].strip()
+    }
+    expected_members = {f"images/{split_name}/{p.name}" for p in img_by_stem.values()} | {
+        f"labels/{split_name}/{p.name}" for p in lbl_by_stem.values()
+    }
+    summary = {
+        "clips": len(clips_in_split),
+        "sampled_frames": len(lbl_by_stem),
+        "boxes": boxes,
+        "empty_label_frames": empty_label_frames,
+    }
+    return summary, clips_in_split, expected_members
+
+
+def _is_clean_posix_member_path(name: str) -> bool:
+    """Verifica se o caminho de um membro ``.zip`` é POSIX relativo limpo."""
+    if not name or "\\" in name or name.startswith("/") or ":" in name:
+        return False
+    parts = PurePosixPath(name).parts
+    return ".." not in parts and "." not in parts
+
+
+def _validate_zip_archive(
+    archive_file: Path,
+    *,
+    max_archive_bytes: int | None,
+    data_yaml_bytes: bytes | None,
+    manifest: dict[str, Any] | None,
+    expected_split_members: set[str],
+    violations: list[str],
+) -> tuple[int | None, str | None]:
+    """Valida pacote ``.zip`` híbrido, paridade de membros e SHA-256 contra o manifesto."""
+    if not archive_file.is_file():
+        violations.append(f"Pacote .zip não encontrado ou inválido: {archive_file}")
+        return None, None
+
+    archive_size_bytes = archive_file.stat().st_size
+    if max_archive_bytes is not None and archive_size_bytes > max_archive_bytes:
+        violations.append(
+            f"Tamanho do pacote ({archive_size_bytes} bytes) excede "
+            f"max_archive_bytes ({max_archive_bytes} bytes)."
+        )
+
+    try:
+        with zipfile.ZipFile(archive_file, mode="r") as zf:
+            corrupt_member = zf.testzip()
+            if corrupt_member is not None:
+                violations.append(f"Membro corrompido no arquivo .zip: {corrupt_member}")
+
+            member_names: list[str] = []
+            seen_names: set[str] = set()
+            for info in zf.infolist():
+                name = info.filename
+                raw_name = info.orig_filename
+                member_names.append(name)
+                if name in seen_names:
+                    violations.append(f"Membro duplicado no arquivo .zip: {name}")
+                seen_names.add(name)
+
+                if not _is_clean_posix_member_path(raw_name) or not _is_clean_posix_member_path(
+                    name
+                ):
+                    violations.append(f"Membro .zip sem caminho POSIX relativo limpo: {raw_name!r}")
+                if info.is_dir():
+                    violations.append(f"Entrada de diretório inesperada no .zip: {name!r}")
+                    continue
+
+                suffix = PurePosixPath(name).suffix.lower()
+                if suffix in {".jpg", ".jpeg"}:
+                    if info.compress_type != zipfile.ZIP_STORED:
+                        violations.append(
+                            f"Compressão inválida para imagem '{name}': esperado ZIP_STORED, "
+                            f"encontrado {info.compress_type}."
+                        )
+                elif suffix in {".txt", ".yaml", ".json"}:
+                    if info.compress_type != zipfile.ZIP_DEFLATED:
+                        violations.append(
+                            f"Compressão inválida para metadado/label '{name}': "
+                            f"esperado ZIP_DEFLATED, encontrado {info.compress_type}."
+                        )
+
+            member_set = set(member_names)
+            for root_file in ("data.yaml", "preprocessing_manifest.json"):
+                if root_file not in member_set:
+                    violations.append(f"Membro obrigatório ausente na raiz do .zip: {root_file}")
+
+            if "data.yaml" in member_set and data_yaml_bytes is not None:
+                if zf.read("data.yaml") != data_yaml_bytes:
+                    violations.append(
+                        "Conteúdo de data.yaml no .zip diverge do diretório derivado."
+                    )
+
+            if "preprocessing_manifest.json" in member_set:
+                try:
+                    zip_manifest = json.loads(
+                        zf.read("preprocessing_manifest.json").decode("utf-8")
+                    )
+                    if not isinstance(zip_manifest, dict):
+                        violations.append(
+                            "preprocessing_manifest.json no .zip não é um objeto JSON."
+                        )
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    violations.append(f"preprocessing_manifest.json inválido no .zip: {exc}")
+
+            expected_all = expected_split_members | {"data.yaml", "preprocessing_manifest.json"}
+            missing_members = sorted(expected_all - member_set)
+            extra_members = sorted(member_set - expected_all)
+            if missing_members:
+                violations.append(
+                    f"Paridade .zip violada: membros ausentes no .zip: {missing_members[:5]}"
+                    + (f" (+{len(missing_members) - 5})" if len(missing_members) > 5 else "")
+                )
+            if extra_members:
+                violations.append(
+                    f"Paridade .zip violada: membros extras no .zip: {extra_members[:5]}"
+                    + (f" (+{len(extra_members) - 5})" if len(extra_members) > 5 else "")
+                )
+    except (zipfile.BadZipFile, OSError) as exc:
+        violations.append(f"Arquivo .zip inválido ou ilegível ({archive_file}): {exc}")
+        return archive_size_bytes, None
+
+    archive_sha256 = _compute_file_sha256(archive_file)
+    if manifest is not None:
+        manifest_size = manifest.get("archive_size_bytes")
+        if manifest_size is not None and manifest_size != archive_size_bytes:
+            violations.append(
+                f"archive_size_bytes no manifesto ({manifest_size}) diverge do pacote "
+                f"({archive_size_bytes})."
+            )
+        manifest_sha = manifest.get("archive_sha256")
+        if manifest_sha is not None and manifest_sha != archive_sha256:
+            violations.append(
+                f"archive_sha256 no manifesto ({manifest_sha}) diverge do SHA-256 real do "
+                f"pacote ({archive_sha256})."
+            )
+
+    return archive_size_bytes, archive_sha256
+
+
+def validate_yolo_dataset(
+    dataset_dir: Path | str,
+    *,
+    archive_path: Path | str | None = None,
+    max_archive_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Valida diretório derivado YOLO e, opcionalmente, seu pacote ``.zip`` híbrido."""
+    if max_archive_bytes is not None:
+        _validate_int_param(max_archive_bytes, "max_archive_bytes", min_value=1)
+
+    dataset_path = Path(dataset_dir)
+    if not dataset_path.is_dir():
+        raise ValueError(f"Diretório do dataset YOLO não encontrado: {dataset_path}")
+
+    violations: list[str] = []
+    data_yaml_bytes = _validate_data_yaml_file(dataset_path / "data.yaml", violations)
+    manifest = _validate_manifest_file(dataset_path / "preprocessing_manifest.json", violations)
+
+    split_summaries: dict[str, dict[str, int]] = {}
+    clips_by_split: dict[str, set[str]] = {}
+    expected_split_members: set[str] = set()
+
+    for split_name in VALID_SPLITS:
+        summary, clips_in_split, split_members = _validate_split_contents(
+            dataset_path, split_name, violations
+        )
+        split_summaries[split_name] = summary
+        clips_by_split[split_name] = clips_in_split
+        expected_split_members.update(split_members)
+
+    for left_split, right_split in (("train", "val"), ("train", "test"), ("val", "test")):
+        overlap = sorted(clips_by_split[left_split] & clips_by_split[right_split])
+        if overlap:
+            violations.append(
+                f"Vazamento de clip_id entre splits '{left_split}' e '{right_split}': "
+                f"{', '.join(overlap)}"
+            )
+
+    archive_checked = archive_path is not None
+    archive_size_bytes: int | None = None
+    archive_sha256: str | None = None
+    if archive_path is not None:
+        archive_size_bytes, archive_sha256 = _validate_zip_archive(
+            Path(archive_path),
+            max_archive_bytes=max_archive_bytes,
+            data_yaml_bytes=data_yaml_bytes,
+            manifest=manifest,
+            expected_split_members=expected_split_members,
+            violations=violations,
+        )
+
+    if violations:
+        bullet_list = "\n".join(f"- {item}" for item in violations)
+        raise ValueError(
+            f"Validação do dataset YOLO falhou em '{dataset_path}' "
+            f"({len(violations)} violação(ões)):\n{bullet_list}"
+        )
+
+    totals = {
+        key: sum(split_summaries[split_name][key] for split_name in VALID_SPLITS)
+        for key in ("clips", "sampled_frames", "boxes", "empty_label_frames")
+    }
+    return {
+        "valid": True,
+        "splits": split_summaries,
+        "totals": totals,
+        "archive_checked": archive_checked,
+        "archive_size_bytes": archive_size_bytes,
+        "archive_sha256": archive_sha256,
+    }

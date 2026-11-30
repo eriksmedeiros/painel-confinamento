@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 import shutil
 import zipfile
 from decimal import Decimal
@@ -30,6 +31,8 @@ from data.preprocess_cvb import (
     resize_frame,
     select_stratified_clip_subset,
     select_subsampled_frames,
+    validate_yolo_dataset,
+    validate_yolo_label_line,
     write_data_yaml,
 )
 from data.splits import CVB_COLUMNS, VALID_SPLITS, load_cvb_split
@@ -1899,3 +1902,359 @@ def test_package_yolo_dataset_repackaging_clears_zip_archive_fields_and_respects
             splits_dir=splits_dir,
             contingency_clips=8,
         )
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("0 0.200000 0.200000 0.200000 0.200000", (0, 0.2, 0.2, 0.2, 0.2)),
+        ("0 0.500000 0.500000 1.000000 1.000000", (0, 0.5, 0.5, 1.0, 1.0)),
+        ("0 0.100000 0.900000 0.200000 0.200000", (0, 0.1, 0.9, 0.2, 0.2)),
+        ("0 0.000500 0.999500 0.001000 0.001000", (0, 0.0005, 0.9995, 0.001, 0.001)),
+    ],
+)
+def test_validate_yolo_label_line_accepts_valid_lines(
+    line: str,
+    expected: tuple[int, float, float, float, float],
+) -> None:
+    assert validate_yolo_label_line(line) == expected
+
+
+def test_validate_yolo_label_line_supports_allowed_class_ids_and_edge_epsilon() -> None:
+    assert validate_yolo_label_line("2 0.5 0.5 0.25 0.25", allowed_class_ids={0, 2}) == (
+        2,
+        0.5,
+        0.5,
+        0.25,
+        0.25,
+    )
+    # Within default 1e-9 epsilon (0.1 - 0.2000000005 / 2 = -2.5e-10)
+    parsed = validate_yolo_label_line("0 0.1 0.5 0.2000000005 0.2")
+    assert parsed[0] == 0
+    with pytest.raises(ValueError, match="borda|cx - w/2"):
+        validate_yolo_label_line(
+            "0 0.1 0.5 0.2000000005 0.2",
+            file_path="labels/train/eps.txt",
+            line_number=4,
+            edge_epsilon=0.0,
+        )
+
+
+@pytest.mark.parametrize(
+    ("bad_line", "reason_pattern"),
+    [
+        ("", "5 tokens"),
+        ("0 0.5 0.5 0.2", "5 tokens"),
+        ("0 0.5 0.5 0.2 0.2 0.9", "5 tokens"),
+        ("1 0.5 0.5 0.2 0.2", "class_id"),
+        ("0.0 0.5 0.5 0.2 0.2", "class_id"),
+        ("cow 0.5 0.5 0.2 0.2", "class_id"),
+        ("0 -0.01 0.5 0.1 0.1", "cx"),
+        ("0 1.01 0.5 0.1 0.1", "cx"),
+        ("0 0.5 -0.01 0.1 0.1", "cy"),
+        ("0 0.5 1.01 0.1 0.1", "cy"),
+        ("0 0.5 0.5 0.0 0.1", "w"),
+        ("0 0.5 0.5 -0.1 0.1", "w"),
+        ("0 0.5 0.5 0.1 0.0", "h"),
+        ("0 0.5 0.5 0.1 -0.1", "h"),
+        ("0 0.5 0.5 1.01 0.1", "w"),
+        ("0 0.5 0.5 0.1 1.01", "h"),
+        ("0 0.05 0.5 0.2 0.2", "cx - w/2"),
+        ("0 0.95 0.5 0.2 0.2", r"cx \+ w/2"),
+        ("0 0.5 0.05 0.2 0.2", "cy - h/2"),
+        ("0 0.5 0.95 0.2 0.2", r"cy \+ h/2"),
+        ("0 nan 0.5 0.2 0.2", "finito"),
+        ("0 0.5 inf 0.2 0.2", "finito"),
+        ("0 0.5 0.5 -inf 0.2", "finito"),
+        ("0 0.5 0.5 0.2 abc", "finito"),
+    ],
+)
+def test_validate_yolo_label_line_rejects_invalid_lines_with_location_and_reason(
+    bad_line: str,
+    reason_pattern: str,
+) -> None:
+    fake_file = "labels/train/clip_01__img_00001.txt"
+    with pytest.raises(ValueError) as exc_info:
+        validate_yolo_label_line(bad_line, file_path=fake_file, line_number=7)
+
+    msg = str(exc_info.value)
+    assert fake_file in msg
+    assert "7" in msg
+    assert re.search(reason_pattern, msg, flags=re.IGNORECASE), msg
+
+
+def _rewrite_zip_with_overrides(
+    src_zip: Path,
+    dst_zip: Path,
+    *,
+    drop_members: set[str] | None = None,
+    rename_members: dict[str, str] | None = None,
+    compress_overrides: dict[str, int] | None = None,
+    content_overrides: dict[str, bytes] | None = None,
+    extra_members: list[tuple[str, bytes, int]] | None = None,
+) -> None:
+    drop = drop_members or set()
+    rename = rename_members or {}
+    comp_map = compress_overrides or {}
+    data_map = content_overrides or {}
+    with (
+        zipfile.ZipFile(src_zip, "r") as zin,
+        zipfile.ZipFile(dst_zip, "w", allowZip64=True) as zout,
+    ):
+        for info in zin.infolist():
+            if info.filename in drop:
+                continue
+            target_name = rename.get(info.filename, info.filename)
+            payload = data_map.get(info.filename, zin.read(info.filename))
+            compress_type = comp_map.get(info.filename, info.compress_type)
+            zi = zipfile.ZipInfo(target_name)
+            zi.filename = target_name
+            zout.writestr(zi, payload, compress_type=compress_type)
+        for name, payload, compress_type in extra_members or []:
+            zi = zipfile.ZipInfo(name)
+            zi.filename = name
+            zout.writestr(zi, payload, compress_type=compress_type)
+
+
+def test_validate_yolo_dataset_valid_directory_and_archive(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+
+    dir_summary = validate_yolo_dataset(derived_dir)
+    assert dir_summary == {
+        "valid": True,
+        "splits": {
+            "train": {"clips": 2, "sampled_frames": 4, "boxes": 4, "empty_label_frames": 2},
+            "val": {"clips": 1, "sampled_frames": 1, "boxes": 1, "empty_label_frames": 0},
+            "test": {"clips": 1, "sampled_frames": 2, "boxes": 1, "empty_label_frames": 1},
+        },
+        "totals": {"clips": 4, "sampled_frames": 7, "boxes": 6, "empty_label_frames": 3},
+        "archive_checked": False,
+        "archive_size_bytes": None,
+        "archive_sha256": None,
+    }
+
+    archive_path = tmp_path / "cvb_yolo.zip"
+    manifest = package_yolo_dataset(derived_dir, archive_path, splits_dir=splits_dir)
+
+    full_summary = validate_yolo_dataset(
+        derived_dir,
+        archive_path=archive_path,
+        max_archive_bytes=manifest["archive_size_bytes"],
+    )
+    assert full_summary == {
+        "valid": True,
+        "splits": dir_summary["splits"],
+        "totals": dir_summary["totals"],
+        "archive_checked": True,
+        "archive_size_bytes": manifest["archive_size_bytes"],
+        "archive_sha256": manifest["archive_sha256"],
+    }
+
+
+def test_validate_yolo_dataset_rejects_corrupted_label_line_with_file_line_and_reason(
+    tmp_path: Path,
+) -> None:
+    cvb_dir, splits_dir, clips_by_split = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+
+    clip_t1 = clips_by_split["train"][0]
+    target_label = derived_dir / "labels" / "train" / f"{clip_t1}__img_00001.txt"
+    lines = target_label.read_text(encoding="utf-8").splitlines()
+    lines[1] = "0 0.950000 0.500000 0.200000 0.100000"
+    target_label.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError) as exc_info:
+        validate_yolo_dataset(derived_dir)
+
+    msg = str(exc_info.value)
+    assert f"{clip_t1}__img_00001.txt" in msg
+    assert "2" in msg
+    assert "cx + w/2" in msg
+
+    # Blank line inside non-empty label file must also be rejected
+    lines[1] = ""
+    target_label.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError) as blank_exc:
+        validate_yolo_dataset(derived_dir)
+    assert f"{clip_t1}__img_00001.txt" in str(blank_exc.value)
+    assert "2" in str(blank_exc.value)
+
+
+def test_validate_yolo_dataset_rejects_parity_stem_and_extension_violations(
+    tmp_path: Path,
+) -> None:
+    cvb_dir, splits_dir, clips_by_split = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+    clip_t1 = clips_by_split["train"][0]
+
+    # Missing label file
+    missing_lbl_dir = tmp_path / "missing_lbl"
+    shutil.copytree(derived_dir, missing_lbl_dir)
+    (missing_lbl_dir / "labels" / "train" / f"{clip_t1}__img_00007.txt").unlink()
+    with pytest.raises(ValueError, match="paridade|ausente"):
+        validate_yolo_dataset(missing_lbl_dir)
+
+    # Orphan label file
+    orphan_lbl_dir = tmp_path / "orphan_lbl"
+    shutil.copytree(derived_dir, orphan_lbl_dir)
+    (orphan_lbl_dir / "labels" / "val" / "orphan_clip__img_00001.txt").write_text(
+        "", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="paridade|órfã|orfa"):
+        validate_yolo_dataset(orphan_lbl_dir)
+
+    # Bad stem without '__'
+    bad_stem_dir = tmp_path / "bad_stem"
+    shutil.copytree(derived_dir, bad_stem_dir)
+    shutil.copy2(
+        bad_stem_dir / "images" / "val" / f"{clips_by_split['val'][0]}__img_00001.jpg",
+        bad_stem_dir / "images" / "val" / "flatname.jpg",
+    )
+    (bad_stem_dir / "labels" / "val" / "flatname.txt").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="stem|<clip_id>__<frame_stem>"):
+        validate_yolo_dataset(bad_stem_dir)
+
+    # Unexpected extension in images/
+    bad_ext_dir = tmp_path / "bad_ext"
+    shutil.copytree(derived_dir, bad_ext_dir)
+    (bad_ext_dir / "images" / "train" / f"{clip_t1}__extra.png").write_bytes(b"png")
+    with pytest.raises(ValueError, match="extensão|extensao|inesperad"):
+        validate_yolo_dataset(bad_ext_dir)
+
+
+def test_validate_yolo_dataset_rejects_split_clip_overlap(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, clips_by_split = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+
+    clip_t1 = clips_by_split["train"][0]
+    shutil.copy2(
+        derived_dir / "images" / "train" / f"{clip_t1}__img_00001.jpg",
+        derived_dir / "images" / "val" / f"{clip_t1}__img_00001.jpg",
+    )
+    shutil.copy2(
+        derived_dir / "labels" / "train" / f"{clip_t1}__img_00001.txt",
+        derived_dir / "labels" / "val" / f"{clip_t1}__img_00001.txt",
+    )
+
+    with pytest.raises(ValueError, match=f"{clip_t1}"):
+        validate_yolo_dataset(derived_dir)
+
+
+@pytest.mark.parametrize(
+    "bad_yaml_bytes",
+    [
+        (
+            b"path: /abs/path\ntrain: images/train\nval: images/val\n"
+            b"test: images/test\nnames:\n  0: cow\n"
+        ),
+        (
+            b"path: .\r\ntrain: images/train\r\nval: images/val\r\n"
+            b"test: images/test\r\nnames:\r\n  0: cow\r\n"
+        ),
+        b"path: .\ntrain: images/train\nval: images/val\ntest: images/test\nnames:\n  0: person\n",
+        b"path: .\ntrain: images\\train\nval: images/val\ntest: images/test\nnames:\n  0: cow\n",
+    ],
+)
+def test_validate_yolo_dataset_rejects_invalid_data_yaml(
+    tmp_path: Path,
+    bad_yaml_bytes: bytes,
+) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+    (derived_dir / "data.yaml").write_bytes(bad_yaml_bytes)
+
+    with pytest.raises(ValueError, match="data.yaml"):
+        validate_yolo_dataset(derived_dir)
+
+
+def test_validate_yolo_dataset_rejects_zip_contract_violations(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, clips_by_split = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+    archive_path = tmp_path / "valid.zip"
+    manifest = package_yolo_dataset(derived_dir, archive_path, splits_dir=splits_dir)
+
+    clip_t1 = clips_by_split["train"][0]
+    jpg_member = f"images/train/{clip_t1}__img_00001.jpg"
+    txt_member = f"labels/train/{clip_t1}__img_00001.txt"
+
+    # 5. Exceeding max_archive_bytes
+    with pytest.raises(ValueError, match="max_archive_bytes"):
+        validate_yolo_dataset(
+            derived_dir,
+            archive_path=archive_path,
+            max_archive_bytes=manifest["archive_size_bytes"] - 1,
+        )
+
+    # 6. SHA-256 mismatch against manifest
+    tampered_dir = tmp_path / "tampered_manifest"
+    shutil.copytree(derived_dir, tampered_dir)
+    tampered_manifest = json.loads(
+        (tampered_dir / "preprocessing_manifest.json").read_text(encoding="utf-8")
+    )
+    tampered_manifest["archive_sha256"] = "0" * 64
+    (tampered_dir / "preprocessing_manifest.json").write_text(
+        json.dumps(tampered_manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="SHA-256|sha256"):
+        validate_yolo_dataset(tampered_dir, archive_path=archive_path)
+
+    # Clear archive_* metadata on derived_dir so zip contract tests isolate each violation
+    manifest_path = derived_dir / "preprocessing_manifest.json"
+    unlinked_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    unlinked_manifest["archive_path"] = None
+    unlinked_manifest["archive_size_bytes"] = None
+    unlinked_manifest["archive_sha256"] = None
+    manifest_path.write_text(json.dumps(unlinked_manifest, indent=2) + "\n", encoding="utf-8")
+
+    # 1. ZIP_DEFLATED on .jpg
+    bad_jpg_comp = tmp_path / "bad_jpg_comp.zip"
+    _rewrite_zip_with_overrides(
+        archive_path,
+        bad_jpg_comp,
+        compress_overrides={jpg_member: zipfile.ZIP_DEFLATED},
+    )
+    with pytest.raises(ValueError, match="ZIP_STORED"):
+        validate_yolo_dataset(derived_dir, archive_path=bad_jpg_comp)
+
+    # 2. ZIP_STORED on .txt
+    bad_txt_comp = tmp_path / "bad_txt_comp.zip"
+    _rewrite_zip_with_overrides(
+        archive_path,
+        bad_txt_comp,
+        compress_overrides={txt_member: zipfile.ZIP_STORED},
+    )
+    with pytest.raises(ValueError, match="ZIP_DEFLATED"):
+        validate_yolo_dataset(derived_dir, archive_path=bad_txt_comp)
+
+    # 3. Non-POSIX backslash path
+    bad_path_zip = tmp_path / "bad_path.zip"
+    _rewrite_zip_with_overrides(
+        archive_path,
+        bad_path_zip,
+        rename_members={jpg_member: jpg_member.replace("/", "\\")},
+    )
+    with pytest.raises(ValueError, match="POSIX"):
+        validate_yolo_dataset(derived_dir, archive_path=bad_path_zip)
+
+    # 4. Missing member parity inside zip
+    missing_member_zip = tmp_path / "missing_member.zip"
+    _rewrite_zip_with_overrides(archive_path, missing_member_zip, drop_members={txt_member})
+    with pytest.raises(ValueError, match="membro|paridade|ausente"):
+        validate_yolo_dataset(derived_dir, archive_path=missing_member_zip)
+
+    # 7. data.yaml mismatch inside zip
+    mismatched_yaml_zip = tmp_path / "mismatched_yaml.zip"
+    _rewrite_zip_with_overrides(
+        archive_path,
+        mismatched_yaml_zip,
+        content_overrides={"data.yaml": b"path: .\ntrain: images/train\n"},
+    )
+    with pytest.raises(ValueError, match="data.yaml"):
+        validate_yolo_dataset(derived_dir, archive_path=mismatched_yaml_zip)
