@@ -160,7 +160,7 @@ def test_select_subsampled_frames_does_not_mutate_input() -> None:
     assert [item["file_name"] for item in selected] == ["img_00001.jpg", "img_00007.jpg"]
 
 
-@pytest.mark.parametrize("bad_stride", [0, -1, -6, False])
+@pytest.mark.parametrize("bad_stride", [0, -1, -6, False, True])
 def test_select_subsampled_frames_invalid_stride_raises(bad_stride: int) -> None:
     images = _make_coco_images(6)
 
@@ -386,6 +386,23 @@ def test_convert_frame_annotations_missing_bbox_raises() -> None:
         convert_frame_annotations_to_yolo([{"id": 1, "category_id": 1}], 1920, 1080)
 
 
+def test_convert_frame_annotations_none_bbox_and_non_dict_entry_raise() -> None:
+    with pytest.raises(ValueError, match="bbox"):
+        convert_frame_annotations_to_yolo(
+            [{"id": 1, "category_id": 1, "bbox": None}],
+            1920,
+            1080,
+        )
+
+    with pytest.raises(ValueError, match="dict"):
+        convert_frame_annotations_to_yolo(
+            ["not_a_dict"],  # type: ignore[list-item]
+            1920,
+            1080,
+            cow_category_ids={1},
+        )
+
+
 def _make_rich_rgb_image(width: int, height: int) -> Image.Image:
     """Cria imagem RGB sintética com gradientes e ruído para compressão realista."""
     r = Image.linear_gradient("L").resize((width, height))
@@ -499,6 +516,33 @@ def test_resize_frame_invalid_jpeg_quality_raises(tmp_path: Path, bad_quality: i
 def test_resize_frame_missing_source_raises_file_not_found(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         resize_frame(tmp_path / "does_not_exist.jpg", tmp_path / "out.jpg")
+
+
+def test_resize_frame_directory_source_raises_file_not_found(tmp_path: Path) -> None:
+    source_dir = tmp_path / "not_a_file"
+    source_dir.mkdir()
+
+    with pytest.raises(FileNotFoundError):
+        resize_frame(source_dir, tmp_path / "out.jpg")
+
+
+def test_resize_frame_custom_max_side_and_jpeg_quality(tmp_path: Path) -> None:
+    src_1080p = tmp_path / "src_1080p.png"
+    _make_rich_rgb_image(1920, 1080).save(src_1080p, format="PNG")
+
+    dst_320 = tmp_path / "dst_320.jpg"
+    assert resize_frame(src_1080p, dst_320, max_side=320) == (320, 180)
+    with Image.open(dst_320) as out_320:
+        assert out_320.format == "JPEG"
+        assert out_320.size == (320, 180)
+
+    src_rich = tmp_path / "src_rich.png"
+    _make_rich_rgb_image(640, 360).save(src_rich, format="PNG")
+    dst_q30 = tmp_path / "dst_q30.jpg"
+    dst_q95 = tmp_path / "dst_q95.jpg"
+    resize_frame(src_rich, dst_q30, jpeg_quality=30)
+    resize_frame(src_rich, dst_q95, jpeg_quality=95)
+    assert dst_q30.stat().st_size < dst_q95.stat().st_size
 
 
 def _write_synthetic_cvb_splits(
@@ -1085,6 +1129,85 @@ def test_preprocess_cvb_dataset_invalid_json_raises(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="JSON"):
         preprocess_cvb_dataset(cvb_dir, tmp_path / "out", splits_dir=splits_dir)
+
+
+def test_preprocess_cvb_dataset_reads_dimensions_from_image_when_coco_dims_none(
+    tmp_path: Path,
+) -> None:
+    cvb_dir = tmp_path / "cvb_raw"
+    splits_dir = tmp_path / "splits"
+    clip_id = "0006_cam1_20200322_000006_beh1_ani1_ins1_cut_1"
+    _build_synthetic_cvb_clip(
+        cvb_dir,
+        clip_id,
+        num_frames=6,
+        width=800,
+        height=400,
+        annotations=[
+            {
+                "id": 1,
+                "image_id": 1,
+                "category_id": 1,
+                "bbox": [80.0, 40.0, 160.0, 80.0],
+            }
+        ],
+    )
+    json_path = cvb_dir / "annotations" / clip_id / "annotations" / "instances_default.json"
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    for img in payload["images"]:
+        img["width"] = None
+        img["height"] = None
+    json_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    _write_synthetic_cvb_splits(
+        splits_dir,
+        {
+            "train": [_make_split_row(clip_id, "beh1", 6, "train")],
+            "val": [],
+            "test": [],
+        },
+    )
+
+    output_dir = tmp_path / "derived_fallback_dims"
+    manifest = preprocess_cvb_dataset(cvb_dir, output_dir, splits_dir=splits_dir)
+
+    assert manifest["totals"]["boxes"] == 1
+    assert (output_dir / "labels" / "train" / f"{clip_id}__img_00001.txt").read_text(
+        encoding="utf-8"
+    ) == "0 0.200000 0.200000 0.200000 0.200000\n"
+
+
+def test_preprocess_cvb_dataset_invalid_seed_and_contingency_params_raise(
+    tmp_path: Path,
+) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+
+    for bad_seed in (-1, True):
+        with pytest.raises(ValueError, match="seed"):
+            preprocess_cvb_dataset(
+                cvb_dir,
+                tmp_path / "out_bad_seed",
+                splits_dir=splits_dir,
+                seed=bad_seed,  # type: ignore[arg-type]
+            )
+
+    for bad_flag in (1, "true", None):
+        with pytest.raises(ValueError, match="contingency_applied"):
+            preprocess_cvb_dataset(
+                cvb_dir,
+                tmp_path / "out_bad_flag",
+                splits_dir=splits_dir,
+                contingency_applied=bad_flag,  # type: ignore[arg-type]
+            )
+
+    for bad_note in (123, ["nota"]):
+        with pytest.raises(ValueError, match="contingency_note"):
+            preprocess_cvb_dataset(
+                cvb_dir,
+                tmp_path / "out_bad_note",
+                splits_dir=splits_dir,
+                contingency_note=bad_note,  # type: ignore[arg-type]
+            )
 
 
 def _make_synthetic_split_dfs(
@@ -1919,6 +2042,100 @@ def test_package_yolo_dataset_repackaging_clears_zip_archive_fields_and_respects
         )
 
 
+def test_package_yolo_dataset_post_hoc_contingency_nulls_pruned_optional_counts(
+    tmp_path: Path,
+) -> None:
+    cvb_dir, splits_dir, clips_by_split = _create_multi_clip_raw_fixture(tmp_path)
+
+    # Keep 6 train, 1 val, 2 test (test has 2 strata so min=2): max_clips=6 prunes
+    # train (6->3) while leaving val (1->1) and test (2->2) unchanged.
+    train_clips = clips_by_split["train"]
+    val_keep = clips_by_split["val"][0]
+    test_clips = clips_by_split["test"][:2]
+
+    kept_rows = {
+        "train": [
+            _make_split_row(cid, "beh1" if idx < 3 else "beh2", 7 + idx, "train")
+            for idx, cid in enumerate(train_clips)
+        ],
+        "val": [_make_split_row(val_keep, "beh1", 7, "val")],
+        "test": [
+            _make_split_row(test_clips[0], "beh1", 10, "test"),
+            _make_split_row(test_clips[1], "beh2", 11, "test"),
+        ],
+    }
+    _write_synthetic_cvb_splits(splits_dir, kept_rows)
+
+    # Add 1 clamped + 1 degenerate box to train_clips[0] and 1 clamped box to val_keep
+    for cid, anns in (
+        (
+            train_clips[0],
+            [
+                {"id": 9001, "image_id": 1, "category_id": 1, "bbox": [-6.0, 20.0, 40.0, 40.0]},
+                {"id": 9002, "image_id": 1, "category_id": 1, "bbox": [10.0, 10.0, 0.0, 20.0]},
+            ],
+        ),
+        (
+            val_keep,
+            [
+                {"id": 9003, "image_id": 1, "category_id": 1, "bbox": [-4.0, 20.0, 40.0, 40.0]},
+            ],
+        ),
+    ):
+        json_path = cvb_dir / "annotations" / cid / "annotations" / "instances_default.json"
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        payload["annotations"].extend(anns)
+        json_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    derived_dir = tmp_path / "derived_pruned_counts"
+    initial_manifest = preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir, seed=42)
+    assert initial_manifest["splits"]["train"]["clamped_boxes"] == 1
+    assert initial_manifest["splits"]["train"]["dropped_degenerate_boxes"] == 1
+    assert initial_manifest["splits"]["val"]["clamped_boxes"] == 1
+    assert initial_manifest["splits"]["test"]["clamped_boxes"] == 0
+
+    archive_path = tmp_path / "pruned_counts.zip"
+    packaged = package_yolo_dataset(
+        derived_dir,
+        archive_path,
+        splits_dir=splits_dir,
+        max_clips=6,
+        seed=42,
+    )
+
+    assert packaged["splits"]["train"]["clips"] == 3
+    assert packaged["splits"]["val"]["clips"] == 1
+    assert packaged["splits"]["test"]["clips"] == 2
+    assert packaged["splits"]["train"]["clamped_boxes"] is None
+    assert packaged["splits"]["train"]["dropped_degenerate_boxes"] is None
+    assert packaged["splits"]["val"]["clamped_boxes"] == 1
+    assert packaged["splits"]["val"]["dropped_degenerate_boxes"] == 0
+    assert packaged["splits"]["test"]["clamped_boxes"] == 0
+    assert packaged["totals"]["clamped_boxes"] is None
+    assert packaged["totals"]["dropped_degenerate_boxes"] is None
+
+
+def test_package_yolo_dataset_stores_jpeg_extension_with_zip_stored(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, clips_by_split = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_jpeg"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+
+    clip_v1 = clips_by_split["val"][0]
+    jpg_path = derived_dir / "images" / "val" / f"{clip_v1}__img_00001.jpg"
+    jpeg_path = derived_dir / "images" / "val" / f"{clip_v1}__img_00001.jpeg"
+    jpg_path.rename(jpeg_path)
+
+    archive_path = tmp_path / "with_jpeg.zip"
+    package_yolo_dataset(derived_dir, archive_path, splits_dir=splits_dir)
+
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        jpeg_info = zf.getinfo(f"images/val/{clip_v1}__img_00001.jpeg")
+        assert jpeg_info.compress_type == zipfile.ZIP_STORED
+
+    summary = validate_yolo_dataset(derived_dir, archive_path=archive_path)
+    assert summary["valid"] is True
+
+
 @pytest.mark.parametrize(
     ("line", "expected"),
     [
@@ -2140,6 +2357,38 @@ def test_validate_yolo_dataset_rejects_parity_stem_and_extension_violations(
     with pytest.raises(ValueError, match="extensão|extensao|inesperad"):
         validate_yolo_dataset(bad_ext_dir)
 
+    # Empty clip_id around '__' (e.g., '__img_00001.jpg')
+    empty_clip_dir = tmp_path / "empty_clip_id"
+    shutil.copytree(derived_dir, empty_clip_dir)
+    shutil.copy2(
+        empty_clip_dir / "images" / "val" / f"{clips_by_split['val'][0]}__img_00001.jpg",
+        empty_clip_dir / "images" / "val" / "__img_00001.jpg",
+    )
+    (empty_clip_dir / "labels" / "val" / "__img_00001.txt").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="clip_id ou frame_stem vazio"):
+        validate_yolo_dataset(empty_clip_dir)
+
+    # Empty frame_stem around '__' (e.g., 'clip_01__.jpg')
+    empty_frame_dir = tmp_path / "empty_frame_stem"
+    shutil.copytree(derived_dir, empty_frame_dir)
+    shutil.copy2(
+        empty_frame_dir / "images" / "val" / f"{clips_by_split['val'][0]}__img_00001.jpg",
+        empty_frame_dir / "images" / "val" / "clip_01__.jpg",
+    )
+    (empty_frame_dir / "labels" / "val" / "clip_01__.txt").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="clip_id ou frame_stem vazio"):
+        validate_yolo_dataset(empty_frame_dir)
+
+
+def test_validate_yolo_dataset_rejects_corrupt_manifest_json(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+    (derived_dir / "preprocessing_manifest.json").write_text("{corrupt json", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="preprocessing_manifest\\.json"):
+        validate_yolo_dataset(derived_dir)
+
 
 def test_validate_yolo_dataset_rejects_split_clip_overlap(tmp_path: Path) -> None:
     cvb_dir, splits_dir, clips_by_split = _create_end_to_end_fixture(tmp_path)
@@ -2274,6 +2523,17 @@ def test_validate_yolo_dataset_rejects_zip_contract_violations(tmp_path: Path) -
     with pytest.raises(ValueError, match="data.yaml"):
         validate_yolo_dataset(derived_dir, archive_path=mismatched_yaml_zip)
 
+    # 8. CRC-corrupted .zip member caught by testzip()
+    corrupt_crc_zip = tmp_path / "corrupt_crc.zip"
+    img_payload = (derived_dir / jpg_member).read_bytes()
+    zip_bytes = bytearray(archive_path.read_bytes())
+    payload_offset = zip_bytes.find(img_payload)
+    assert payload_offset != -1
+    zip_bytes[payload_offset + len(img_payload) // 2] ^= 0xFF
+    corrupt_crc_zip.write_bytes(bytes(zip_bytes))
+    with pytest.raises(ValueError, match=f"Membro corrompido.*{re.escape(jpg_member)}"):
+        validate_yolo_dataset(derived_dir, archive_path=corrupt_crc_zip)
+
 
 def test_cli_arg_parser_defaults() -> None:
     assert DEFAULT_CVB_DIR == Path("dados/CVB_dataset")
@@ -2346,15 +2606,21 @@ def test_cli_main_end_to_end_synthetic_dataset(
     }
 
     stdout = capsys.readouterr().out
-    assert "train" in stdout
-    assert "val" in stdout
-    assert "test" in stdout
-    assert str(manifest["archive_size_bytes"]) in stdout
-    assert manifest["archive_sha256"] in stdout
-    assert "False" in stdout
-    assert "33" in stdout
-    assert "7" in stdout
-    assert "6" in stdout
+    stdout_lines = stdout.splitlines()
+    assert "  - train: clipes=2, quadros=4, caixas=4, quadros_vazios=2" in stdout_lines
+    assert "  - val: clipes=1, quadros=1, caixas=1, quadros_vazios=0" in stdout_lines
+    assert "  - test: clipes=1, quadros=2, caixas=1, quadros_vazios=1" in stdout_lines
+    assert "  - clipes: 4" in stdout_lines
+    assert "  - quadros_brutos: 33" in stdout_lines
+    assert "  - quadros_amostrados: 7" in stdout_lines
+    assert "  - caixas: 6" in stdout_lines
+    assert "  - caixas_clampadas: 3" in stdout_lines
+    assert "  - caixas_degeneradas_descartadas: 2" in stdout_lines
+    assert "  - quadros_vazios: 3" in stdout_lines
+    assert f"  - arquivo: {manifest['archive_path']}" in stdout_lines
+    assert f"  - tamanho: {manifest['archive_size_bytes']} bytes (" in stdout
+    assert f"  - sha256: {manifest['archive_sha256']}" in stdout_lines
+    assert "  - contingencia_ativa (contingency_applied): False" in stdout_lines
 
 
 def test_cli_main_with_max_clips_proactive_contingency(
@@ -2403,9 +2669,12 @@ def test_cli_main_with_max_clips_proactive_contingency(
         assert zip_manifest["selected_clips_by_split"] == expected_selected
 
     stdout = capsys.readouterr().out
-    assert "True" in stdout
-    assert "8" in stdout
-    assert manifest["archive_sha256"] in stdout
+    stdout_lines = stdout.splitlines()
+    assert "  - clipes: 8" in stdout_lines
+    assert f"  - tamanho: {manifest['archive_size_bytes']} bytes (" in stdout
+    assert f"  - sha256: {manifest['archive_sha256']}" in stdout_lines
+    assert "  - contingencia_ativa (contingency_applied): True" in stdout_lines
+    assert f"  - nota_contingencia: {manifest['contingency_note']}" in stdout_lines
 
 
 def test_cli_subprocess_help_lists_all_required_flags() -> None:
