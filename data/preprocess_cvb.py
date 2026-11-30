@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
+import zipfile
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -34,6 +36,8 @@ DATA_YAML_CONTENT = (
     f"  {YOLO_CLASS_ID}: {YOLO_CLASS_NAME}\n"
 )
 _MICRO_UNIT_SCALE = 1_000_000
+_SHA256_CHUNK_BYTES = 1024 * 1024
+_ZIP_DEFLATE_LEVEL = 6
 
 
 @dataclass(frozen=True)
@@ -261,25 +265,50 @@ def write_data_yaml(output_dir: Path | str) -> Path:
     return data_yaml_path
 
 
-def _validate_output_outside_cvb(cvb_path: Path, output_path: Path) -> None:
-    """Garante que ``output_dir`` não coincide nem reside dentro de ``cvb_dir``."""
-    resolved_cvb = cvb_path.resolve()
-    resolved_out = output_path.resolve()
-    if resolved_out == resolved_cvb or resolved_out.is_relative_to(resolved_cvb):
+def _write_manifest(manifest_path: Path, manifest: dict[str, Any]) -> None:
+    """Grava ``preprocessing_manifest.json`` em UTF-8 LF com chaves ordenadas."""
+    manifest_payload = json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    with manifest_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(manifest_payload)
+
+
+def _validate_path_outside_root(
+    root_path: Path,
+    target_path: Path,
+    *,
+    root_name: str,
+    target_name: str,
+    reason: str,
+) -> None:
+    """Garante que ``target_path`` não coincide nem reside dentro de ``root_path``."""
+    resolved_root = root_path.resolve()
+    resolved_target = target_path.resolve()
+    if resolved_target == resolved_root or resolved_target.is_relative_to(resolved_root):
         raise ValueError(
-            f"Parâmetro 'output_dir' inválido ({output_path}): "
-            "não pode coincidir ou residir dentro de 'cvb_dir' (invariante somente leitura)."
+            f"Parâmetro '{target_name}' inválido ({target_path}): "
+            f"não pode coincidir ou residir dentro de '{root_name}' ({reason})."
         )
 
 
-def _load_and_validate_cvb_splits(splits_dir: Path | str) -> dict[str, dict[str, str]]:
-    """Carrega ``cvb_{train,val,test}.csv`` via ``load_cvb_split`` e valida isolamento."""
-    beh_code_by_split: dict[str, dict[str, str]] = {}
+def _validate_output_outside_cvb(cvb_path: Path, output_path: Path) -> None:
+    """Garante que ``output_dir`` não coincide nem reside dentro de ``cvb_dir``."""
+    _validate_path_outside_root(
+        cvb_path,
+        output_path,
+        root_name="cvb_dir",
+        target_name="output_dir",
+        reason="invariante somente leitura",
+    )
+
+
+def _load_cvb_split_frames(splits_dir: Path | str) -> dict[str, pd.DataFrame]:
+    """Carrega e valida DataFrames congelados ``cvb_{train,val,test}.csv``."""
+    split_frames: dict[str, pd.DataFrame] = {}
     owner_by_clip: dict[str, str] = {}
 
     for split_name in VALID_SPLITS:
         df = load_cvb_split(split_name, splits_dir=splits_dir)
-        split_clips: dict[str, str] = {}
+        seen_in_split: set[str] = set()
         for row in df.to_dict(orient="records"):
             clip_id = str(row["clip_id"])
             if not clip_id.strip():
@@ -290,18 +319,29 @@ def _load_and_validate_cvb_splits(splits_dir: Path | str) -> dict[str, dict[str,
                     f"Coluna 'split' inválida no CSV '{split_name}': "
                     f"esperado '{split_name}', encontrado '{row_split}' ({clip_id})."
                 )
-            if clip_id in split_clips:
+            if clip_id in seen_in_split:
                 raise ValueError(f"clip_id duplicado no split '{split_name}': {clip_id}")
             if clip_id in owner_by_clip:
                 raise ValueError(
                     f"Sobreposição/vazamento de clip_id entre splits "
                     f"'{owner_by_clip[clip_id]}' e '{split_name}': {clip_id}"
                 )
+            seen_in_split.add(clip_id)
             owner_by_clip[clip_id] = split_name
-            split_clips[clip_id] = str(row["beh_code"])
-        beh_code_by_split[split_name] = split_clips
+        split_frames[split_name] = df
 
-    return beh_code_by_split
+    return split_frames
+
+
+def _load_and_validate_cvb_splits(splits_dir: Path | str) -> dict[str, dict[str, str]]:
+    """Carrega ``cvb_{train,val,test}.csv`` via ``load_cvb_split`` e valida isolamento."""
+    split_frames = _load_cvb_split_frames(splits_dir)
+    return {
+        split_name: {
+            str(row["clip_id"]): str(row["beh_code"]) for row in df.to_dict(orient="records")
+        }
+        for split_name, df in split_frames.items()
+    }
 
 
 def _resolve_selected_clips(
@@ -624,9 +664,7 @@ def preprocess_cvb_dataset(
     }
 
     manifest_path = out_path / "preprocessing_manifest.json"
-    manifest_payload = json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    with manifest_path.open("w", encoding="utf-8", newline="\n") as fh:
-        fh.write(manifest_payload)
+    _write_manifest(manifest_path, manifest)
 
     return manifest
 
@@ -798,3 +836,418 @@ def select_stratified_clip_subset(
         selected_by_split[split_name] = sorted(chosen)
 
     return selected_by_split
+
+
+def _compute_file_sha256(file_path: Path, chunk_size: int = _SHA256_CHUNK_BYTES) -> str:
+    """Calcula SHA-256 em streaming para suportar pacotes grandes sem sobrecarregar RAM."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        while chunk := fh.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _write_hybrid_zip(dataset_path: Path, archive_file: Path) -> int:
+    """Empacota ``dataset_dir`` em ``.zip`` híbrido com caminhos POSIX relativos."""
+    archive_file.parent.mkdir(parents=True, exist_ok=True)
+    files = sorted(
+        (path for path in dataset_path.rglob("*") if path.is_file()),
+        key=lambda path: path.relative_to(dataset_path).as_posix(),
+    )
+    with zipfile.ZipFile(archive_file, mode="w", allowZip64=True) as zf:
+        for file_path in files:
+            arcname = file_path.relative_to(dataset_path).as_posix()
+            if file_path.suffix.lower() in {".jpg", ".jpeg"}:
+                zf.write(file_path, arcname=arcname, compress_type=zipfile.ZIP_STORED)
+            else:
+                zf.write(
+                    file_path,
+                    arcname=arcname,
+                    compress_type=zipfile.ZIP_DEFLATED,
+                    compresslevel=_ZIP_DEFLATE_LEVEL,
+                )
+    return archive_file.stat().st_size
+
+
+def _extract_clip_id_from_stem(stem: str) -> str:
+    """Extrai ``clip_id`` de um stem achatado ``<clip_id>__<frame_stem>`` (ADR-0005)."""
+    if "__" not in stem:
+        raise ValueError(
+            f"Stem de arquivo derivado inválido (esperado '<clip_id>__<frame_stem>'): {stem!r}"
+        )
+    return stem.rsplit("__", 1)[0]
+
+
+def _validate_derived_dataset_dir(dataset_path: Path) -> tuple[Path, dict[str, Any]]:
+    """Valida estrutura derivada YOLO e lê ``preprocessing_manifest.json``."""
+    if not dataset_path.is_dir():
+        raise FileNotFoundError(f"Diretório derivado não encontrado: {dataset_path}")
+
+    data_yaml_path = dataset_path / "data.yaml"
+    if not data_yaml_path.is_file():
+        raise FileNotFoundError(f"Arquivo data.yaml não encontrado em: {dataset_path}")
+
+    manifest_path = dataset_path / "preprocessing_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Arquivo preprocessing_manifest.json não encontrado em: {dataset_path}"
+        )
+
+    for split_name in VALID_SPLITS:
+        images_dir = dataset_path / "images" / split_name
+        labels_dir = dataset_path / "labels" / split_name
+        if not images_dir.is_dir():
+            raise FileNotFoundError(f"Subdiretório images/{split_name} ausente em: {dataset_path}")
+        if not labels_dir.is_dir():
+            raise FileNotFoundError(f"Subdiretório labels/{split_name} ausente em: {dataset_path}")
+
+    try:
+        with manifest_path.open("r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"JSON inválido em preprocessing_manifest.json: {manifest_path}") from exc
+
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Estrutura inválida em preprocessing_manifest.json: {manifest_path}")
+
+    return manifest_path, manifest
+
+
+def _list_split_files_with_parity(
+    dataset_path: Path,
+    split_name: str,
+) -> tuple[list[Path], list[Path]]:
+    """Lista arquivos de imagem e label de um split garantindo paridade 1:1 de stems."""
+    img_files = sorted(
+        path for path in (dataset_path / "images" / split_name).iterdir() if path.is_file()
+    )
+    lbl_files = sorted(
+        path for path in (dataset_path / "labels" / split_name).iterdir() if path.is_file()
+    )
+    if {path.stem for path in img_files} != {path.stem for path in lbl_files}:
+        raise ValueError(
+            f"Paridade imagem-label violada no split '{split_name}' em: {dataset_path}"
+        )
+    return img_files, lbl_files
+
+
+def _collect_present_clips_by_split(dataset_path: Path) -> dict[str, list[str]]:
+    """Descobre ``clip_id`` presentes em ``dataset_dir`` verificando paridade imagem-label."""
+    present: dict[str, list[str]] = {}
+    for split_name in VALID_SPLITS:
+        img_files, _ = _list_split_files_with_parity(dataset_path, split_name)
+        present[split_name] = sorted({_extract_clip_id_from_stem(path.stem) for path in img_files})
+    return present
+
+
+def _restrict_splits_to_present_clips(
+    split_frames: Mapping[str, pd.DataFrame],
+    present_clips_by_split: Mapping[str, Sequence[str]],
+) -> dict[str, pd.DataFrame]:
+    """Restringe DataFrames dos splits congelados aos clipes presentes em ``dataset_dir``."""
+    owner_by_clip = {
+        str(clip_id): split_name
+        for split_name in VALID_SPLITS
+        for clip_id in split_frames[split_name]["clip_id"].astype(str).tolist()
+    }
+    restricted: dict[str, pd.DataFrame] = {}
+    for split_name in VALID_SPLITS:
+        df = split_frames[split_name]
+        valid_in_split = set(df["clip_id"].astype(str).tolist())
+        present_list = list(present_clips_by_split[split_name])
+        for clip_id in present_list:
+            if clip_id not in valid_in_split:
+                if clip_id in owner_by_clip:
+                    raise ValueError(
+                        f"Violação de isolamento de split: clipe '{clip_id}' em "
+                        f"'{split_name}' pertence ao split '{owner_by_clip[clip_id]}'."
+                    )
+                raise ValueError(
+                    f"Clipe '{clip_id}' presente em '{split_name}' "
+                    "não pertence aos splits congelados."
+                )
+        present_set = set(present_list)
+        restricted[split_name] = df[df["clip_id"].astype(str).isin(present_set)].reset_index(
+            drop=True
+        )
+    return restricted
+
+
+def _resolve_filtered_optional_count(
+    prev_split: Mapping[str, Any],
+    key: str,
+    *,
+    unchanged_split: bool,
+) -> int | None:
+    """Preserva contagem exata quando inalterada ou zero; caso contrário retorna ``None``."""
+    prev_value = prev_split.get(key)
+    if unchanged_split and isinstance(prev_value, int) and not isinstance(prev_value, bool):
+        return prev_value
+    if prev_value == 0:
+        return 0
+    return None
+
+
+def _sum_optional_ints(values: Sequence[int | None]) -> int | None:
+    """Soma inteiros retornando ``None`` quando qualquer parcela for desconhecida."""
+    if any(value is None for value in values):
+        return None
+    return sum(value for value in values if value is not None)
+
+
+def _prune_unselected_split_files(
+    dataset_path: Path,
+    split_name: str,
+    selected_clips: set[str],
+) -> None:
+    """Remove imagens e labels de clipes não selecionados dentro de um split."""
+    for folder_name in ("images", "labels"):
+        split_dir = dataset_path / folder_name / split_name
+        for file_path in sorted(split_dir.iterdir()):
+            if not file_path.is_file():
+                continue
+            if _extract_clip_id_from_stem(file_path.stem) not in selected_clips:
+                file_path.unlink()
+
+
+def _recompute_split_manifest_entry(
+    dataset_path: Path,
+    split_name: str,
+    selected_clips: list[str],
+    split_df: pd.DataFrame,
+    prev_split: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Recalcula estatísticas de um split após filtragem sem reler dados brutos."""
+    _, remaining_lbls = _list_split_files_with_parity(dataset_path, split_name)
+    boxes = 0
+    empty_label_frames = 0
+    for lbl_file in remaining_lbls:
+        lines = [line for line in lbl_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if lines:
+            boxes += len(lines)
+        else:
+            empty_label_frames += 1
+
+    clip_meta = {
+        str(row["clip_id"]): (str(row["beh_code"]), int(row["num_frames"]))
+        for row in split_df.to_dict(orient="records")
+    }
+    beh_counts = Counter(clip_meta[cid][0] for cid in selected_clips)
+    raw_frames = sum(clip_meta[cid][1] for cid in selected_clips)
+
+    prev_clip_ids = prev_split.get("clip_ids")
+    unchanged_split = (
+        isinstance(prev_clip_ids, list)
+        and sorted(str(item) for item in prev_clip_ids) == selected_clips
+    )
+
+    return {
+        "beh_code_counts": {beh: int(beh_counts[beh]) for beh in sorted(beh_counts)},
+        "boxes": boxes,
+        "clamped_boxes": _resolve_filtered_optional_count(
+            prev_split, "clamped_boxes", unchanged_split=unchanged_split
+        ),
+        "clip_ids": list(selected_clips),
+        "clips": len(selected_clips),
+        "dropped_degenerate_boxes": _resolve_filtered_optional_count(
+            prev_split, "dropped_degenerate_boxes", unchanged_split=unchanged_split
+        ),
+        "empty_label_frames": empty_label_frames,
+        "raw_frames": raw_frames,
+        "sampled_frames": len(remaining_lbls),
+    }
+
+
+def _apply_contingency_filter_in_place(
+    dataset_path: Path,
+    manifest_path: Path,
+    manifest: dict[str, Any],
+    split_frames: Mapping[str, pd.DataFrame],
+    *,
+    target_total: int,
+    seed: int,
+    contingency_note: str,
+) -> dict[str, Any]:
+    """Filtra ``dataset_dir`` in-place para subconjunto estratificado sem reler dados brutos."""
+    selected_by_split = select_stratified_clip_subset(
+        split_frames,
+        target_total=target_total,
+        seed=seed,
+    )
+
+    raw_previous_splits = manifest.get("splits")
+    previous_splits: Mapping[str, Any] = (
+        raw_previous_splits if isinstance(raw_previous_splits, Mapping) else {}
+    )
+    new_splits: dict[str, dict[str, Any]] = {}
+
+    for split_name in VALID_SPLITS:
+        selected_clips = selected_by_split[split_name]
+        _prune_unselected_split_files(dataset_path, split_name, set(selected_clips))
+        raw_prev_split = previous_splits.get(split_name)
+        prev_split: Mapping[str, Any] = (
+            raw_prev_split if isinstance(raw_prev_split, Mapping) else {}
+        )
+        new_splits[split_name] = _recompute_split_manifest_entry(
+            dataset_path,
+            split_name,
+            selected_clips,
+            split_frames[split_name],
+            prev_split,
+        )
+
+    new_totals: dict[str, Any] = {
+        "boxes": sum(new_splits[s]["boxes"] for s in VALID_SPLITS),
+        "clamped_boxes": _sum_optional_ints([new_splits[s]["clamped_boxes"] for s in VALID_SPLITS]),
+        "clips": sum(new_splits[s]["clips"] for s in VALID_SPLITS),
+        "dropped_degenerate_boxes": _sum_optional_ints(
+            [new_splits[s]["dropped_degenerate_boxes"] for s in VALID_SPLITS]
+        ),
+        "empty_label_frames": sum(new_splits[s]["empty_label_frames"] for s in VALID_SPLITS),
+        "raw_frames": sum(new_splits[s]["raw_frames"] for s in VALID_SPLITS),
+        "sampled_frames": sum(new_splits[s]["sampled_frames"] for s in VALID_SPLITS),
+    }
+
+    updated = dict(manifest)
+    updated["archive_path"] = None
+    updated["archive_sha256"] = None
+    updated["archive_size_bytes"] = None
+    updated["contingency_applied"] = True
+    updated["contingency_note"] = contingency_note
+    updated["selected_clips_by_split"] = {
+        split_name: list(selected_by_split[split_name]) for split_name in VALID_SPLITS
+    }
+    updated["splits"] = new_splits
+    updated["totals"] = new_totals
+    _write_manifest(manifest_path, updated)
+    return updated
+
+
+def package_yolo_dataset(
+    dataset_dir: Path | str,
+    archive_path: Path | str,
+    *,
+    max_archive_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES,
+    splits_dir: Path | str = DEFAULT_SPLITS_DIR,
+    contingency_clips: int = DEFAULT_CONTINGENCY_CLIPS,
+    max_clips: int | None = None,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """Empacota derivado YOLO em ``.zip`` híbrido com contingência estratificada automática."""
+    _validate_int_param(max_archive_bytes, "max_archive_bytes", min_value=1)
+    _validate_int_param(contingency_clips, "contingency_clips", min_value=1)
+    if max_clips is not None:
+        _validate_int_param(max_clips, "max_clips", min_value=1)
+    _validate_int_param(seed, "seed", min_value=0)
+
+    dataset_path = Path(dataset_dir)
+    archive_file = Path(archive_path)
+    _validate_path_outside_root(
+        dataset_path,
+        archive_file,
+        root_name="dataset_dir",
+        target_name="archive_path",
+        reason="evita inclusão recursiva do pacote",
+    )
+    if archive_file.exists() and archive_file.is_dir():
+        raise ValueError(
+            f"Parâmetro 'archive_path' inválido ({archive_path}): "
+            "não pode apontar para um diretório existente."
+        )
+
+    manifest_path, manifest = _validate_derived_dataset_dir(dataset_path)
+    present_clips_by_split = _collect_present_clips_by_split(dataset_path)
+    current_total_clips = sum(len(clips) for clips in present_clips_by_split.values())
+
+    # Garante archive_* nulos no manifesto empacotado dentro do .zip (ADR-0005).
+    if (
+        manifest.get("archive_path") is not None
+        or manifest.get("archive_sha256") is not None
+        or manifest.get("archive_size_bytes") is not None
+    ):
+        manifest["archive_path"] = None
+        manifest["archive_sha256"] = None
+        manifest["archive_size_bytes"] = None
+        _write_manifest(manifest_path, manifest)
+
+    split_frames: dict[str, pd.DataFrame] | None = None
+    contingency_applied = bool(manifest.get("contingency_applied", False))
+
+    if max_clips is not None and current_total_clips > max_clips:
+        split_frames = _restrict_splits_to_present_clips(
+            _load_cvb_split_frames(splits_dir),
+            present_clips_by_split,
+        )
+        proactive_note = (
+            f"Contingência estratificada proativa acionada via max_clips={max_clips}: "
+            f"subconjunto reduzido de {current_total_clips} para {max_clips} clipes "
+            f"(seed={seed}) preservando splits congelados."
+        )
+        manifest = _apply_contingency_filter_in_place(
+            dataset_path,
+            manifest_path,
+            manifest,
+            split_frames,
+            target_total=max_clips,
+            seed=seed,
+            contingency_note=proactive_note,
+        )
+        contingency_applied = True
+        present_clips_by_split = manifest["selected_clips_by_split"]
+        current_total_clips = int(manifest["totals"]["clips"])
+
+    archive_size_bytes = _write_hybrid_zip(dataset_path, archive_file)
+
+    if archive_size_bytes > max_archive_bytes:
+        target_total = (
+            min(max_clips, contingency_clips) if max_clips is not None else contingency_clips
+        )
+        if contingency_applied or current_total_clips <= target_total:
+            raise ValueError(
+                f"Tamanho do pacote ({archive_size_bytes} bytes) excede o teto "
+                f"max_archive_bytes ({max_archive_bytes} bytes) e não pode ser reduzido "
+                f"(contingency_applied={contingency_applied}, clips={current_total_clips}, "
+                f"target_total={target_total})."
+            )
+
+        if split_frames is None:
+            split_frames = _restrict_splits_to_present_clips(
+                _load_cvb_split_frames(splits_dir),
+                present_clips_by_split,
+            )
+        auto_note = (
+            f"Contingência estratificada automática acionada: pacote completo com "
+            f"{archive_size_bytes} bytes excedeu max_archive_bytes={max_archive_bytes} bytes; "
+            f"subconjunto reduzido de {current_total_clips} para {target_total} clipes "
+            f"(seed={seed}) preservando splits congelados."
+        )
+        manifest = _apply_contingency_filter_in_place(
+            dataset_path,
+            manifest_path,
+            manifest,
+            split_frames,
+            target_total=target_total,
+            seed=seed,
+            contingency_note=auto_note,
+        )
+        archive_size_bytes = _write_hybrid_zip(dataset_path, archive_file)
+        if archive_size_bytes > max_archive_bytes:
+            raise ValueError(
+                f"Tamanho do pacote após contingência ({archive_size_bytes} bytes) ainda "
+                f"excede o teto max_archive_bytes ({max_archive_bytes} bytes)."
+            )
+
+    archive_sha256 = _compute_file_sha256(archive_file)
+    resolved_archive = archive_file.resolve()
+    dataset_parent = dataset_path.resolve().parent
+    if resolved_archive.is_relative_to(dataset_parent):
+        archive_path_str = resolved_archive.relative_to(dataset_parent).as_posix()
+    else:
+        archive_path_str = archive_file.name
+
+    manifest["archive_path"] = archive_path_str
+    manifest["archive_size_bytes"] = archive_size_bytes
+    manifest["archive_sha256"] = archive_sha256
+    _write_manifest(manifest_path, manifest)
+
+    return manifest

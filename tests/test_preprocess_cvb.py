@@ -4,8 +4,10 @@ import copy
 import hashlib
 import json
 import math
+import shutil
+import zipfile
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pandas as pd
 import pytest
@@ -23,6 +25,7 @@ from data.preprocess_cvb import (
     YoloBoxConversion,
     coco_bbox_to_yolo,
     convert_frame_annotations_to_yolo,
+    package_yolo_dataset,
     preprocess_cvb_dataset,
     resize_frame,
     select_stratified_clip_subset,
@@ -1304,3 +1307,595 @@ def test_select_stratified_clip_subset_invalid_inputs_raise() -> None:
     for bad_seed in (-1, False, "42"):
         with pytest.raises(ValueError, match="seed"):
             select_stratified_clip_subset(base_splits, target_total=5, seed=bad_seed)  # type: ignore[arg-type]
+
+
+def _build_rich_cvb_clip(
+    cvb_dir: Path,
+    clip_id: str,
+    *,
+    num_frames: int,
+    annotations: list[dict[str, object]],
+) -> None:
+    """Cria clipe sintético com quadros RGB ricos (apenas índices subamostrados 1 e 7)."""
+    ann_dir = cvb_dir / "annotations" / clip_id / "annotations"
+    ann_dir.mkdir(parents=True, exist_ok=True)
+    frames_dir = cvb_dir / "raw_frames" / clip_id
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    images = [
+        {
+            "id": idx,
+            "file_name": f"cattle/raw_frames_15sec_subset1/{clip_id}/img_{idx:05d}.jpg",
+            "width": 640,
+            "height": 360,
+        }
+        for idx in range(1, num_frames + 1)
+    ]
+
+    for idx in range(1, num_frames + 1, DEFAULT_STRIDE):
+        _make_rich_rgb_image(640, 360).save(
+            frames_dir / f"img_{idx:05d}.jpg",
+            format="JPEG",
+            quality=90,
+        )
+
+    payload = {
+        "categories": [{"id": 1, "name": "cow", "supercategory": ""}],
+        "images": images,
+        "annotations": annotations,
+    }
+    (ann_dir / "instances_default.json").write_text(
+        json.dumps(payload, indent=2),
+        encoding="utf-8",
+    )
+
+
+def _create_multi_clip_packaging_fixture(
+    root: Path,
+) -> tuple[Path, Path, Path, dict[str, list[str]]]:
+    """Cria dataset derivado com 12 clipes (train=6, val=3, test=3) e 2 beh_codes por split."""
+    cvb_dir = root / "cvb_raw"
+    splits_dir = root / "splits"
+    derived_dir = root / "derived_yolo"
+
+    clip_specs = [
+        # (split, idx, beh_code, num_frames, frame1_boxes, frame7_boxes)
+        ("train", 1, "beh1", 7, 2, 0),
+        ("train", 2, "beh1", 8, 1, 1),
+        ("train", 3, "beh1", 9, 0, 0),
+        ("train", 4, "beh2", 10, 3, 1),
+        ("train", 5, "beh2", 11, 0, 2),
+        ("train", 6, "beh2", 12, 1, 0),
+        ("val", 7, "beh1", 7, 2, 0),
+        ("val", 8, "beh1", 8, 0, 1),
+        ("val", 9, "beh2", 9, 1, 1),
+        ("test", 10, "beh1", 10, 0, 0),
+        ("test", 11, "beh2", 11, 2, 1),
+        ("test", 12, "beh2", 12, 1, 0),
+    ]
+
+    rows_by_split: dict[str, list[dict[str, object]]] = {s: [] for s in VALID_SPLITS}
+    clips_by_split: dict[str, list[str]] = {s: [] for s in VALID_SPLITS}
+
+    ann_counter = 1
+    for split_name, idx, beh_code, num_frames, f1_boxes, f7_boxes in clip_specs:
+        clip_id = f"{idx:04d}_cam1_20200322_{idx:06d}_{beh_code}_ani1_ins1_cut_1"
+        annotations: list[dict[str, object]] = []
+        for box_idx in range(f1_boxes):
+            annotations.append(
+                {
+                    "id": ann_counter,
+                    "image_id": 1,
+                    "category_id": 1,
+                    "bbox": [32.0 + box_idx * 40.0, 36.0, 64.0, 72.0],
+                }
+            )
+            ann_counter += 1
+        for box_idx in range(f7_boxes):
+            annotations.append(
+                {
+                    "id": ann_counter,
+                    "image_id": 7,
+                    "category_id": 1,
+                    "bbox": [64.0 + box_idx * 40.0, 72.0, 96.0, 54.0],
+                }
+            )
+            ann_counter += 1
+
+        _build_rich_cvb_clip(cvb_dir, clip_id, num_frames=num_frames, annotations=annotations)
+        rows_by_split[split_name].append(_make_split_row(clip_id, beh_code, num_frames, split_name))
+        clips_by_split[split_name].append(clip_id)
+
+    _write_synthetic_cvb_splits(splits_dir, rows_by_split)
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir, seed=42)
+    return cvb_dir, splits_dir, derived_dir, clips_by_split
+
+
+def _compute_expected_stats_from_disk(
+    dataset_dir: Path,
+    splits_dir: Path,
+    expected_clips_by_split: dict[str, list[str]],
+) -> tuple[dict[str, dict[str, object]], dict[str, int]]:
+    """Calcula contagens esperadas a partir dos CSVs congelados e arquivos restantes em disco."""
+    split_dfs = {s: load_cvb_split(s, splits_dir=splits_dir) for s in VALID_SPLITS}
+    per_split: dict[str, dict[str, object]] = {}
+    totals = {
+        "boxes": 0,
+        "clips": 0,
+        "empty_label_frames": 0,
+        "raw_frames": 0,
+        "sampled_frames": 0,
+    }
+
+    for split_name in VALID_SPLITS:
+        selected = sorted(expected_clips_by_split[split_name])
+        df = split_dfs[split_name]
+        df_sub = df[df["clip_id"].astype(str).isin(selected)]
+        beh_counts: dict[str, int] = {}
+        for beh in sorted(df_sub["beh_code"].astype(str).tolist()):
+            beh_counts[beh] = beh_counts.get(beh, 0) + 1
+        raw_frames = int(df_sub["num_frames"].astype(int).sum())
+
+        lbl_files = sorted((dataset_dir / "labels" / split_name).glob("*.txt"))
+        boxes = 0
+        empty_frames = 0
+        for lbl in lbl_files:
+            lines = [ln for ln in lbl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if lines:
+                boxes += len(lines)
+            else:
+                empty_frames += 1
+
+        split_entry: dict[str, object] = {
+            "beh_code_counts": beh_counts,
+            "boxes": boxes,
+            "clip_ids": selected,
+            "clips": len(selected),
+            "empty_label_frames": empty_frames,
+            "raw_frames": raw_frames,
+            "sampled_frames": len(lbl_files),
+        }
+        per_split[split_name] = split_entry
+        totals["boxes"] += boxes
+        totals["clips"] += len(selected)
+        totals["empty_label_frames"] += empty_frames
+        totals["raw_frames"] += raw_frames
+        totals["sampled_frames"] += len(lbl_files)
+
+    return per_split, totals
+
+
+def test_package_yolo_dataset_normal_hybrid_zip_and_extraction_parity(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+    shutil.rmtree(cvb_dir)
+
+    archive_path = tmp_path / "packages" / "cvb_yolo_5fps_640.zip"
+    expected_before_files = {
+        p.relative_to(derived_dir).as_posix(): p.read_bytes()
+        for p in derived_dir.rglob("*")
+        if p.is_file() and p.name != "preprocessing_manifest.json"
+    }
+
+    manifest = package_yolo_dataset(
+        derived_dir,
+        archive_path,
+        splits_dir=splits_dir,
+    )
+
+    assert archive_path.is_file()
+    actual_size = archive_path.stat().st_size
+    actual_sha256 = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+
+    assert manifest["contingency_applied"] is False
+    assert manifest["contingency_note"] is None
+    assert manifest["archive_size_bytes"] == actual_size
+    assert manifest["archive_sha256"] == actual_sha256
+    assert manifest["archive_path"] == "packages/cvb_yolo_5fps_640.zip"
+
+    on_disk_bytes = (derived_dir / "preprocessing_manifest.json").read_bytes()
+    assert b"\r\n" not in on_disk_bytes
+    assert on_disk_bytes.decode("utf-8") == (
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    )
+
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        infos = zf.infolist()
+        names = [info.filename for info in infos]
+        assert names == sorted(names)
+        assert "data.yaml" in names
+        assert "preprocessing_manifest.json" in names
+
+        for info in infos:
+            assert "\\" not in info.filename
+            assert not info.filename.startswith("/")
+            assert ":" not in info.filename
+            suffix = Path(info.filename).suffix.lower()
+            if suffix in {".jpg", ".jpeg"}:
+                assert info.compress_type == zipfile.ZIP_STORED
+            else:
+                assert info.compress_type == zipfile.ZIP_DEFLATED
+
+        zip_manifest = json.loads(zf.read("preprocessing_manifest.json").decode("utf-8"))
+        assert zip_manifest["contingency_applied"] is False
+        assert zip_manifest["archive_path"] is None
+        assert zip_manifest["archive_size_bytes"] is None
+        assert zip_manifest["archive_sha256"] is None
+
+        extracted_dir = tmp_path / "extracted"
+        zf.extractall(extracted_dir)
+
+    extracted_files = {
+        p.relative_to(extracted_dir).as_posix(): p.read_bytes()
+        for p in extracted_dir.rglob("*")
+        if p.is_file() and p.name != "preprocessing_manifest.json"
+    }
+    assert extracted_files == expected_before_files
+
+    for split_name in VALID_SPLITS:
+        img_stems = {p.stem for p in (extracted_dir / "images" / split_name).glob("*.jpg")}
+        lbl_stems = {p.stem for p in (extracted_dir / "labels" / split_name).glob("*.txt")}
+        assert img_stems == lbl_stems
+        assert len(img_stems) > 0
+
+
+def test_package_yolo_dataset_outside_parent_uses_archive_filename(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "nested" / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+
+    archive_path = tmp_path / "external_out" / "cvb_yolo.zip"
+    manifest = package_yolo_dataset(derived_dir, archive_path, splits_dir=splits_dir)
+
+    assert manifest["archive_path"] == "cvb_yolo.zip"
+    assert manifest["archive_size_bytes"] == archive_path.stat().st_size
+
+
+def test_package_yolo_dataset_auto_contingency_without_raw_data(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, derived_dir, _ = _create_multi_clip_packaging_fixture(tmp_path)
+    shutil.rmtree(cvb_dir)
+
+    splits_dfs = {s: load_cvb_split(s, splits_dir=splits_dir) for s in VALID_SPLITS}
+    expected_subset = select_stratified_clip_subset(splits_dfs, target_total=8, seed=42)
+
+    total_jpg_bytes = sum(p.stat().st_size for p in derived_dir.glob("images/*/*.jpg"))
+    ceiling_bytes = int(total_jpg_bytes * 0.85)
+    archive_path = tmp_path / "cvb_contingency.zip"
+
+    manifest = package_yolo_dataset(
+        derived_dir,
+        archive_path,
+        max_archive_bytes=ceiling_bytes,
+        splits_dir=splits_dir,
+        contingency_clips=8,
+        seed=42,
+    )
+
+    assert archive_path.is_file()
+    actual_size = archive_path.stat().st_size
+    actual_sha256 = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    assert actual_size <= ceiling_bytes
+
+    assert manifest["contingency_applied"] is True
+    assert isinstance(manifest["contingency_note"], str)
+    assert manifest["contingency_note"].strip() != ""
+    assert str(ceiling_bytes) in manifest["contingency_note"]
+    assert "seed=42" in manifest["contingency_note"]
+    assert "8" in manifest["contingency_note"]
+    assert manifest["selected_clips_by_split"] == expected_subset
+    assert manifest["archive_size_bytes"] == actual_size
+    assert manifest["archive_sha256"] == actual_sha256
+    assert manifest["archive_path"] == "cvb_contingency.zip"
+
+    on_disk_manifest = json.loads(
+        (derived_dir / "preprocessing_manifest.json").read_text(encoding="utf-8")
+    )
+    assert on_disk_manifest == manifest
+
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        zip_manifest = json.loads(zf.read("preprocessing_manifest.json").decode("utf-8"))
+        assert zip_manifest["contingency_applied"] is True
+        assert zip_manifest["contingency_note"] == manifest["contingency_note"]
+        assert zip_manifest["selected_clips_by_split"] == expected_subset
+        assert zip_manifest["archive_path"] is None
+        assert zip_manifest["archive_size_bytes"] is None
+        assert zip_manifest["archive_sha256"] is None
+
+        zip_names = set(zf.namelist())
+        for split_name in VALID_SPLITS:
+            expected_clips = set(expected_subset[split_name])
+            zip_imgs = {
+                PurePosixPath(n).stem for n in zip_names if n.startswith(f"images/{split_name}/")
+            }
+            zip_lbls = {
+                PurePosixPath(n).stem for n in zip_names if n.startswith(f"labels/{split_name}/")
+            }
+            assert zip_imgs == zip_lbls
+            assert {s.rsplit("__", 1)[0] for s in zip_imgs} == expected_clips
+
+    seen_clips_by_split: dict[str, set[str]] = {}
+    for split_name in VALID_SPLITS:
+        disk_imgs = {p.stem for p in (derived_dir / "images" / split_name).glob("*.jpg")}
+        disk_lbls = {p.stem for p in (derived_dir / "labels" / split_name).glob("*.txt")}
+        assert disk_imgs == disk_lbls
+        seen_clips = {stem.rsplit("__", 1)[0] for stem in disk_imgs}
+        assert seen_clips == set(expected_subset[split_name])
+        seen_clips_by_split[split_name] = seen_clips
+
+        split_df = splits_dfs[split_name]
+        beh_lookup = dict(
+            zip(split_df["clip_id"].astype(str), split_df["beh_code"].astype(str), strict=True)
+        )
+        assert {beh_lookup[cid] for cid in seen_clips} == {"beh1", "beh2"}
+
+    assert seen_clips_by_split["train"].isdisjoint(seen_clips_by_split["val"])
+    assert seen_clips_by_split["train"].isdisjoint(seen_clips_by_split["test"])
+    assert seen_clips_by_split["val"].isdisjoint(seen_clips_by_split["test"])
+
+    expected_splits, expected_totals = _compute_expected_stats_from_disk(
+        derived_dir, splits_dir, expected_subset
+    )
+    for split_name in VALID_SPLITS:
+        for key, expected_val in expected_splits[split_name].items():
+            assert manifest["splits"][split_name][key] == expected_val
+            assert zip_manifest["splits"][split_name][key] == expected_val
+    for key, expected_val in expected_totals.items():
+        assert manifest["totals"][key] == expected_val
+        assert zip_manifest["totals"][key] == expected_val
+
+
+def test_package_yolo_dataset_proactive_max_clips_trigger(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, derived_dir, _ = _create_multi_clip_packaging_fixture(tmp_path)
+    shutil.rmtree(cvb_dir)
+
+    splits_dfs = {s: load_cvb_split(s, splits_dir=splits_dir) for s in VALID_SPLITS}
+    expected_subset = select_stratified_clip_subset(splits_dfs, target_total=8, seed=77)
+    archive_path = tmp_path / "proactive.zip"
+
+    manifest = package_yolo_dataset(
+        derived_dir,
+        archive_path,
+        max_archive_bytes=10_000_000_000,
+        splits_dir=splits_dir,
+        max_clips=8,
+        seed=77,
+    )
+
+    assert manifest["contingency_applied"] is True
+    assert isinstance(manifest["contingency_note"], str)
+    assert manifest["contingency_note"].strip() != ""
+    assert "seed=77" in manifest["contingency_note"]
+    assert "8" in manifest["contingency_note"]
+    assert manifest["selected_clips_by_split"] == expected_subset
+    assert manifest["totals"]["clips"] == 8
+
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        zip_manifest = json.loads(zf.read("preprocessing_manifest.json").decode("utf-8"))
+        assert zip_manifest["contingency_applied"] is True
+        assert zip_manifest["selected_clips_by_split"] == expected_subset
+
+    for split_name in VALID_SPLITS:
+        disk_clips = {
+            p.stem.rsplit("__", 1)[0] for p in (derived_dir / "images" / split_name).glob("*.jpg")
+        }
+        assert disk_clips == set(expected_subset[split_name])
+
+
+def test_package_yolo_dataset_max_clips_ge_total_does_not_trigger_contingency(
+    tmp_path: Path,
+) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+
+    archive_path = tmp_path / "full.zip"
+    manifest = package_yolo_dataset(
+        derived_dir,
+        archive_path,
+        splits_dir=splits_dir,
+        max_clips=10,
+    )
+
+    assert manifest["contingency_applied"] is False
+    assert manifest["contingency_note"] is None
+    assert manifest["totals"]["clips"] == 4
+
+
+def test_package_yolo_dataset_proactive_restricts_to_present_subset_clips(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, derived_dir, clips_by_split = _create_multi_clip_packaging_fixture(
+        tmp_path
+    )
+    shutil.rmtree(cvb_dir)
+
+    # Remove 2 train clips manually via an earlier proactive call (12 -> 10 clips)
+    first_zip = tmp_path / "first_10.zip"
+    package_yolo_dataset(derived_dir, first_zip, splits_dir=splits_dir, max_clips=10, seed=42)
+    # Reset contingency flag to simulate an already-subsetted derived dir packaged further to 8
+    manifest_path = derived_dir / "preprocessing_manifest.json"
+    manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_data["contingency_applied"] = False
+    manifest_data["contingency_note"] = None
+    manifest_path.write_text(json.dumps(manifest_data, indent=2) + "\n", encoding="utf-8")
+
+    present_clips = {
+        s: sorted({p.stem.rsplit("__", 1)[0] for p in (derived_dir / "images" / s).glob("*.jpg")})
+        for s in VALID_SPLITS
+    }
+    assert sum(len(v) for v in present_clips.values()) == 10
+    assert set(present_clips["train"]).issubset(set(clips_by_split["train"]))
+
+    second_zip = tmp_path / "second_8.zip"
+    manifest = package_yolo_dataset(
+        derived_dir, second_zip, splits_dir=splits_dir, max_clips=8, seed=99
+    )
+
+    assert manifest["contingency_applied"] is True
+    assert manifest["totals"]["clips"] == 8
+    for s in VALID_SPLITS:
+        assert set(manifest["selected_clips_by_split"][s]).issubset(set(present_clips[s]))
+
+
+def test_package_yolo_dataset_still_exceeds_ceiling_raises(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, derived_dir, _ = _create_multi_clip_packaging_fixture(tmp_path)
+    shutil.rmtree(cvb_dir)
+
+    archive_path = tmp_path / "too_small.zip"
+    with pytest.raises(ValueError, match="max_archive_bytes|100"):
+        package_yolo_dataset(
+            derived_dir,
+            archive_path,
+            max_archive_bytes=100,
+            splits_dir=splits_dir,
+            contingency_clips=8,
+            seed=42,
+        )
+
+    # Also raises when current_total_clips <= contingency_clips and still exceeds ceiling
+    cvb_dir2, splits_dir2, _ = _create_end_to_end_fixture(tmp_path / "case2")
+    derived2 = tmp_path / "case2" / "derived"
+    preprocess_cvb_dataset(cvb_dir2, derived2, splits_dir=splits_dir2)
+    with pytest.raises(ValueError, match="max_archive_bytes|50"):
+        package_yolo_dataset(
+            derived2,
+            tmp_path / "case2" / "too_small2.zip",
+            max_archive_bytes=50,
+            splits_dir=splits_dir2,
+            contingency_clips=10,
+        )
+
+
+def test_package_yolo_dataset_guards_and_validation_errors(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+
+    with pytest.raises(ValueError, match="archive_path"):
+        package_yolo_dataset(derived_dir, derived_dir / "inside.zip", splits_dir=splits_dir)
+
+    with pytest.raises(ValueError, match="archive_path"):
+        package_yolo_dataset(
+            derived_dir, derived_dir / "images" / "inside.zip", splits_dir=splits_dir
+        )
+
+    with pytest.raises(ValueError, match="archive_path"):
+        package_yolo_dataset(derived_dir, derived_dir, splits_dir=splits_dir)
+
+    existing_dir_target = tmp_path / "existing_dir"
+    existing_dir_target.mkdir()
+    with pytest.raises(ValueError, match="archive_path"):
+        package_yolo_dataset(derived_dir, existing_dir_target, splits_dir=splits_dir)
+
+    with pytest.raises(FileNotFoundError):
+        package_yolo_dataset(
+            tmp_path / "missing_derived", tmp_path / "out.zip", splits_dir=splits_dir
+        )
+
+    no_yaml = tmp_path / "no_yaml"
+    shutil.copytree(derived_dir, no_yaml)
+    (no_yaml / "data.yaml").unlink()
+    with pytest.raises(FileNotFoundError, match="data.yaml"):
+        package_yolo_dataset(no_yaml, tmp_path / "no_yaml.zip", splits_dir=splits_dir)
+
+    no_manifest = tmp_path / "no_manifest"
+    shutil.copytree(derived_dir, no_manifest)
+    (no_manifest / "preprocessing_manifest.json").unlink()
+    with pytest.raises(FileNotFoundError, match="preprocessing_manifest.json"):
+        package_yolo_dataset(no_manifest, tmp_path / "no_manifest.zip", splits_dir=splits_dir)
+
+    bad_manifest = tmp_path / "bad_manifest"
+    shutil.copytree(derived_dir, bad_manifest)
+    (bad_manifest / "preprocessing_manifest.json").write_text("{broken", encoding="utf-8")
+    with pytest.raises(ValueError, match="preprocessing_manifest.json"):
+        package_yolo_dataset(bad_manifest, tmp_path / "bad_manifest.zip", splits_dir=splits_dir)
+
+    missing_split_dir = tmp_path / "missing_split"
+    shutil.copytree(derived_dir, missing_split_dir)
+    shutil.rmtree(missing_split_dir / "labels" / "val")
+    with pytest.raises(FileNotFoundError):
+        package_yolo_dataset(
+            missing_split_dir, tmp_path / "missing_split.zip", splits_dir=splits_dir
+        )
+
+    out_zip = tmp_path / "valid_out.zip"
+    for bad_max_bytes in (0, -10, True):
+        with pytest.raises(ValueError, match="max_archive_bytes"):
+            package_yolo_dataset(
+                derived_dir,
+                out_zip,
+                max_archive_bytes=bad_max_bytes,  # type: ignore[arg-type]
+                splits_dir=splits_dir,
+            )
+
+    for bad_cont in (0, -1, False):
+        with pytest.raises(ValueError, match="contingency_clips"):
+            package_yolo_dataset(
+                derived_dir,
+                out_zip,
+                contingency_clips=bad_cont,  # type: ignore[arg-type]
+                splits_dir=splits_dir,
+            )
+
+    for bad_max_clips in (0, -3, True):
+        with pytest.raises(ValueError, match="max_clips"):
+            package_yolo_dataset(
+                derived_dir,
+                out_zip,
+                max_clips=bad_max_clips,  # type: ignore[arg-type]
+                splits_dir=splits_dir,
+            )
+
+    for bad_seed in (-1, False):
+        with pytest.raises(ValueError, match="seed"):
+            package_yolo_dataset(
+                derived_dir,
+                out_zip,
+                seed=bad_seed,  # type: ignore[arg-type]
+                splits_dir=splits_dir,
+            )
+
+
+def test_package_yolo_dataset_repackaging_clears_zip_archive_fields_and_respects_prior_contingency(
+    tmp_path: Path,
+) -> None:
+    cvb_dir, splits_dir, derived_dir, _ = _create_multi_clip_packaging_fixture(tmp_path)
+    shutil.rmtree(cvb_dir)
+
+    first_zip = tmp_path / "first.zip"
+    first_manifest = package_yolo_dataset(
+        derived_dir,
+        first_zip,
+        splits_dir=splits_dir,
+        max_clips=10,
+        seed=42,
+    )
+    assert first_manifest["archive_path"] == "first.zip"
+    assert first_manifest["contingency_applied"] is True
+
+    # Re-packaging keeps contingency_applied=True and archive_* null inside second zip
+    second_zip = tmp_path / "second.zip"
+    second_manifest = package_yolo_dataset(
+        derived_dir,
+        second_zip,
+        splits_dir=splits_dir,
+    )
+    assert second_manifest["archive_path"] == "second.zip"
+    assert second_manifest["contingency_applied"] is True
+    assert second_manifest["archive_sha256"] == hashlib.sha256(second_zip.read_bytes()).hexdigest()
+
+    with zipfile.ZipFile(second_zip, "r") as zf:
+        zip_manifest = json.loads(zf.read("preprocessing_manifest.json").decode("utf-8"))
+        assert zip_manifest["archive_path"] is None
+        assert zip_manifest["archive_size_bytes"] is None
+        assert zip_manifest["archive_sha256"] is None
+        assert zip_manifest["contingency_applied"] is True
+
+    # Already-applied contingency cannot trigger automatic reduction again if ceiling is too small
+    with pytest.raises(ValueError, match="max_archive_bytes"):
+        package_yolo_dataset(
+            derived_dir,
+            tmp_path / "too_small_after_contingency.zip",
+            max_archive_bytes=100,
+            splits_dir=splits_dir,
+            contingency_clips=8,
+        )
