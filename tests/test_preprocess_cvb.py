@@ -30,6 +30,9 @@ from data.preprocess_cvb import (
     YOLO_CLASS_NAME,
     YoloBoxConversion,
     _build_arg_parser,
+    _format_cli_summary,
+    _is_clean_posix_member_path,
+    _resolve_filtered_optional_count,
     coco_bbox_to_yolo,
     convert_frame_annotations_to_yolo,
     main,
@@ -2752,3 +2755,302 @@ def test_cli_main_invalid_flags_raise_value_error(tmp_path: Path) -> None:
                 "0",
             ]
         )
+
+
+def test_preprocess_cvb_dataset_rerun_cleans_stale_files_and_preserves_on_invalid_input(
+    tmp_path: Path,
+) -> None:
+    cvb_dir, splits_dir, clips_by_split = _create_end_to_end_fixture(tmp_path)
+    output_dir = tmp_path / "derived_yolo"
+    clip_t1 = clips_by_split["train"][0]
+    clip_te1 = clips_by_split["test"][0]
+
+    preprocess_cvb_dataset(cvb_dir, output_dir, splits_dir=splits_dir, stride=6)
+    snapshot_valid = _snapshot_tree_sha256(output_dir)
+
+    with pytest.raises(ValueError, match="stride"):
+        preprocess_cvb_dataset(cvb_dir, output_dir, splits_dir=splits_dir, stride=0)
+    assert _snapshot_tree_sha256(output_dir) == snapshot_valid
+
+    with pytest.raises(ValueError):
+        preprocess_cvb_dataset(
+            cvb_dir,
+            output_dir,
+            splits_dir=splits_dir,
+            selected_clips_by_split={"train": ["missing_clip"], "val": [], "test": []},
+        )
+    assert _snapshot_tree_sha256(output_dir) == snapshot_valid
+
+    with pytest.raises(FileNotFoundError):
+        preprocess_cvb_dataset(tmp_path / "missing_cvb", output_dir, splits_dir=splits_dir)
+    assert _snapshot_tree_sha256(output_dir) == snapshot_valid
+
+    manifest = preprocess_cvb_dataset(
+        cvb_dir,
+        output_dir,
+        splits_dir=splits_dir,
+        stride=12,
+        selected_clips_by_split={"train": [clip_t1], "val": [], "test": [clip_te1]},
+    )
+
+    assert sorted(p.stem for p in (output_dir / "images" / "train").iterdir()) == [
+        f"{clip_t1}__img_00001"
+    ]
+    assert sorted(p.stem for p in (output_dir / "labels" / "train").iterdir()) == [
+        f"{clip_t1}__img_00001"
+    ]
+    assert list((output_dir / "images" / "val").iterdir()) == []
+    assert list((output_dir / "labels" / "val").iterdir()) == []
+    assert sorted(p.stem for p in (output_dir / "images" / "test").iterdir()) == [
+        f"{clip_te1}__img_00001"
+    ]
+    assert sorted(p.stem for p in (output_dir / "labels" / "test").iterdir()) == [
+        f"{clip_te1}__img_00001"
+    ]
+    assert manifest["totals"]["clips"] == 2
+    assert manifest["totals"]["sampled_frames"] == 2
+    assert validate_yolo_dataset(output_dir)["valid"] is True
+
+
+def test_validate_yolo_dataset_rejects_manifest_vs_disk_mismatches(tmp_path: Path) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+    base_dir = tmp_path / "derived_base"
+    preprocess_cvb_dataset(cvb_dir, base_dir, splits_dir=splits_dir)
+    base_manifest = json.loads(
+        (base_dir / "preprocessing_manifest.json").read_text(encoding="utf-8")
+    )
+
+    def _assert_tampered_manifest_rejected(
+        case_name: str,
+        mutator: object,
+        pattern: str,
+    ) -> None:
+        case_dir = tmp_path / f"tamper_{case_name}"
+        shutil.copytree(base_dir, case_dir)
+        tampered = copy.deepcopy(base_manifest)
+        mutator(tampered)  # type: ignore[operator]
+        (case_dir / "preprocessing_manifest.json").write_text(
+            json.dumps(tampered, indent=2) + "\n", encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match=pattern):
+            validate_yolo_dataset(case_dir)
+
+    _assert_tampered_manifest_rejected(
+        "split_boxes",
+        lambda m: m["splits"]["train"].__setitem__("boxes", 999),
+        r"splits\.train\.boxes",
+    )
+    _assert_tampered_manifest_rejected(
+        "split_clips_bool",
+        lambda m: m["splits"]["val"].__setitem__("clips", True),
+        r"splits\.val\.clips",
+    )
+    _assert_tampered_manifest_rejected(
+        "split_clip_ids",
+        lambda m: m["splits"]["test"].__setitem__("clip_ids", ["wrong_clip"]),
+        r"splits\.test\.clip_ids",
+    )
+    _assert_tampered_manifest_rejected(
+        "totals_sampled",
+        lambda m: m["totals"].__setitem__("sampled_frames", 999),
+        r"totals\.sampled_frames",
+    )
+    _assert_tampered_manifest_rejected(
+        "selected_clips",
+        lambda m: m["selected_clips_by_split"].__setitem__("val", []),
+        r"selected_clips_by_split\.val",
+    )
+
+
+def test_validate_yolo_dataset_rejects_zip_manifest_mismatches_and_corrupt_streams(
+    tmp_path: Path,
+) -> None:
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+    archive_path = tmp_path / "valid.zip"
+    package_yolo_dataset(derived_dir, archive_path, splits_dir=splits_dir)
+
+    manifest_path = derived_dir / "preprocessing_manifest.json"
+    disk_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    disk_manifest["archive_path"] = None
+    disk_manifest["archive_size_bytes"] = None
+    disk_manifest["archive_sha256"] = None
+    manifest_path.write_text(json.dumps(disk_manifest, indent=2) + "\n", encoding="utf-8")
+
+    # 1. Non-null archive_sha256 inside zipped manifest
+    non_null_zip = tmp_path / "non_null_zip_manifest.zip"
+    bad_zip_m1 = copy.deepcopy(disk_manifest)
+    bad_zip_m1["archive_sha256"] = "a" * 64
+    _rewrite_zip_with_overrides(
+        archive_path,
+        non_null_zip,
+        content_overrides={"preprocessing_manifest.json": json.dumps(bad_zip_m1).encode("utf-8")},
+    )
+    with pytest.raises(ValueError, match="archive_sha256"):
+        validate_yolo_dataset(derived_dir, archive_path=non_null_zip)
+
+    # 2. Divergent non-archive field inside zipped manifest
+    divergent_zip = tmp_path / "divergent_zip_manifest.zip"
+    bad_zip_m2 = copy.deepcopy(disk_manifest)
+    bad_zip_m2["stride"] = 99
+    _rewrite_zip_with_overrides(
+        archive_path,
+        divergent_zip,
+        content_overrides={"preprocessing_manifest.json": json.dumps(bad_zip_m2).encode("utf-8")},
+    )
+    with pytest.raises(ValueError, match="stride"):
+        validate_yolo_dataset(derived_dir, archive_path=divergent_zip)
+
+    # 3. Corrupt JSON inside zipped manifest
+    corrupt_json_zip = tmp_path / "corrupt_zip_manifest.zip"
+    _rewrite_zip_with_overrides(
+        archive_path,
+        corrupt_json_zip,
+        content_overrides={"preprocessing_manifest.json": b"{corrupt json"},
+    )
+    with pytest.raises(ValueError, match="preprocessing_manifest\\.json"):
+        validate_yolo_dataset(derived_dir, archive_path=corrupt_json_zip)
+
+    # 4. Corrupt deflate stream yields structured ValueError (never uncaught zlib.error/EOFError)
+    corrupt_deflate_zip = tmp_path / "corrupt_deflate.zip"
+    raw_zip = bytearray(archive_path.read_bytes())
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        yaml_info = zf.getinfo("data.yaml")
+        header_offset = yaml_info.header_offset
+        # Local header layout: 30 fixed bytes + filename_len + extra_len before compressed payload
+        fname_len = int.from_bytes(raw_zip[header_offset + 26 : header_offset + 28], "little")
+        extra_len = int.from_bytes(raw_zip[header_offset + 28 : header_offset + 30], "little")
+        payload_start = header_offset + 30 + fname_len + extra_len
+        for idx in range(payload_start, payload_start + min(8, yaml_info.compress_size)):
+            raw_zip[idx] ^= 0xFF
+    corrupt_deflate_zip.write_bytes(bytes(raw_zip))
+    with pytest.raises(ValueError, match="zip|data\\.yaml|corromp|ileg"):
+        validate_yolo_dataset(derived_dir, archive_path=corrupt_deflate_zip)
+
+
+def test_package_yolo_dataset_unlinks_oversized_zip_on_value_error(tmp_path: Path) -> None:
+    cvb_dir1, splits_dir1, _ = _create_end_to_end_fixture(tmp_path / "case1")
+    derived1 = tmp_path / "case1" / "derived"
+    preprocess_cvb_dataset(cvb_dir1, derived1, splits_dir=splits_dir1)
+    archive1 = tmp_path / "case1" / "oversized_direct.zip"
+
+    with pytest.raises(ValueError, match="max_archive_bytes"):
+        package_yolo_dataset(
+            derived1,
+            archive1,
+            max_archive_bytes=50,
+            splits_dir=splits_dir1,
+            contingency_clips=10,
+        )
+    assert not archive1.exists()
+
+    _, splits_dir2, derived2, _ = _create_multi_clip_packaging_fixture(tmp_path / "case2")
+    archive2 = tmp_path / "case2" / "oversized_post_contingency.zip"
+
+    with pytest.raises(ValueError, match="max_archive_bytes"):
+        package_yolo_dataset(
+            derived2,
+            archive2,
+            max_archive_bytes=100,
+            splits_dir=splits_dir2,
+            contingency_clips=8,
+            seed=42,
+        )
+    assert not archive2.exists()
+
+
+def test_is_clean_posix_member_path_rejects_dot_and_empty_segments(tmp_path: Path) -> None:
+    assert _is_clean_posix_member_path("./data.yaml") is False
+    assert _is_clean_posix_member_path("a/./b") is False
+    assert _is_clean_posix_member_path("a//b") is False
+    assert _is_clean_posix_member_path("a/../b") is False
+    assert _is_clean_posix_member_path("images/train/clip__img.jpg/") is False
+    assert _is_clean_posix_member_path("images/train/clip__img.jpg") is True
+
+    cvb_dir, splits_dir, _ = _create_end_to_end_fixture(tmp_path)
+    derived_dir = tmp_path / "derived_yolo"
+    preprocess_cvb_dataset(cvb_dir, derived_dir, splits_dir=splits_dir)
+    archive_path = tmp_path / "valid.zip"
+    package_yolo_dataset(derived_dir, archive_path, splits_dir=splits_dir)
+
+    manifest_path = derived_dir / "preprocessing_manifest.json"
+    unlinked = json.loads(manifest_path.read_text(encoding="utf-8"))
+    unlinked["archive_path"] = None
+    unlinked["archive_size_bytes"] = None
+    unlinked["archive_sha256"] = None
+    manifest_path.write_text(json.dumps(unlinked, indent=2) + "\n", encoding="utf-8")
+
+    dot_zip = tmp_path / "dot_member.zip"
+    _rewrite_zip_with_overrides(
+        archive_path,
+        dot_zip,
+        rename_members={"data.yaml": "./data.yaml"},
+    )
+    with pytest.raises(ValueError, match="POSIX"):
+        validate_yolo_dataset(derived_dir, archive_path=dot_zip)
+
+
+def test_resolve_filtered_optional_count_rejects_bool_false() -> None:
+    assert (
+        _resolve_filtered_optional_count(
+            {"clamped_boxes": False}, "clamped_boxes", unchanged_split=False
+        )
+        is None
+    )
+    assert (
+        _resolve_filtered_optional_count(
+            {"clamped_boxes": False}, "clamped_boxes", unchanged_split=True
+        )
+        is None
+    )
+    assert (
+        _resolve_filtered_optional_count(
+            {"clamped_boxes": 0}, "clamped_boxes", unchanged_split=False
+        )
+        == 0
+    )
+    assert (
+        _resolve_filtered_optional_count(
+            {"clamped_boxes": 4}, "clamped_boxes", unchanged_split=True
+        )
+        == 4
+    )
+    assert (
+        _resolve_filtered_optional_count(
+            {"clamped_boxes": 4}, "clamped_boxes", unchanged_split=False
+        )
+        is None
+    )
+
+
+def test_format_cli_summary_renders_na_when_optional_counts_are_none() -> None:
+    manifest = {
+        "splits": {
+            "train": {"clips": 2, "sampled_frames": 4, "boxes": 3, "empty_label_frames": 1},
+            "val": {"clips": 1, "sampled_frames": 2, "boxes": 1, "empty_label_frames": 1},
+            "test": {"clips": 1, "sampled_frames": 2, "boxes": 1, "empty_label_frames": 1},
+        },
+        "totals": {
+            "clips": 4,
+            "raw_frames": 30,
+            "sampled_frames": 8,
+            "boxes": 5,
+            "clamped_boxes": None,
+            "dropped_degenerate_boxes": None,
+            "empty_label_frames": 3,
+        },
+        "archive_path": "cvb.zip",
+        "archive_size_bytes": 1024,
+        "archive_sha256": "deadbeef",
+        "contingency_applied": True,
+        "contingency_note": "Subconjunto estratificado",
+    }
+
+    summary = _format_cli_summary(manifest, max_archive_bytes=2048)
+    lines = summary.splitlines()
+
+    assert "  - caixas_clampadas: N/A" in lines
+    assert "  - caixas_degeneradas_descartadas: N/A" in lines
+    assert "  - caixas_clampadas: None" not in lines
+    assert "  - caixas_degeneradas_descartadas: None" not in lines

@@ -8,7 +8,9 @@ import json
 import math
 import random
 import re
+import shutil
 import zipfile
+import zlib
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -598,6 +600,10 @@ def preprocess_cvb_dataset(
     clips_to_process = _resolve_selected_clips(beh_code_by_split, selected_clips_by_split)
 
     write_data_yaml(out_path)
+    for managed_name in ("images", "labels"):
+        managed_dir = out_path / managed_name
+        if managed_dir.is_dir():
+            shutil.rmtree(managed_dir)
 
     split_summaries: dict[str, dict[str, Any]] = {}
     totals = {
@@ -986,10 +992,9 @@ def _resolve_filtered_optional_count(
 ) -> int | None:
     """Preserva contagem exata quando inalterada ou zero; caso contrário retorna ``None``."""
     prev_value = prev_split.get(key)
-    if unchanged_split and isinstance(prev_value, int) and not isinstance(prev_value, bool):
-        return prev_value
-    if prev_value == 0:
-        return 0
+    if isinstance(prev_value, int) and not isinstance(prev_value, bool):
+        if unchanged_split or prev_value == 0:
+            return prev_value
     return None
 
 
@@ -1204,6 +1209,7 @@ def package_yolo_dataset(
     archive_size_bytes = _write_hybrid_zip(dataset_path, archive_file)
 
     if archive_size_bytes > max_archive_bytes:
+        archive_file.unlink(missing_ok=True)
         target_total = (
             min(max_clips, contingency_clips) if max_clips is not None else contingency_clips
         )
@@ -1237,6 +1243,7 @@ def package_yolo_dataset(
         )
         archive_size_bytes = _write_hybrid_zip(dataset_path, archive_file)
         if archive_size_bytes > max_archive_bytes:
+            archive_file.unlink(missing_ok=True)
             raise ValueError(
                 f"Tamanho do pacote após contingência ({archive_size_bytes} bytes) ainda "
                 f"excede o teto max_archive_bytes ({max_archive_bytes} bytes)."
@@ -1271,6 +1278,18 @@ _REQUIRED_MANIFEST_FIELDS = (
     "selected_clips_by_split",
     "contingency_applied",
 )
+_ARCHIVE_MANIFEST_FIELDS = (
+    "archive_path",
+    "archive_size_bytes",
+    "archive_sha256",
+)
+_MANIFEST_DISK_COUNT_KEYS = (
+    "clips",
+    "sampled_frames",
+    "boxes",
+    "empty_label_frames",
+)
+_ZIP_READ_ERRORS = (zipfile.BadZipFile, OSError, zlib.error, EOFError)
 
 
 def validate_yolo_label_line(
@@ -1575,12 +1594,138 @@ def _validate_split_contents(
     return summary, clips_in_split, expected_members
 
 
-def _is_clean_posix_member_path(name: str) -> bool:
+def _is_clean_posix_member_path(name: str, *, is_dir: bool = False) -> bool:
     """Verifica se o caminho de um membro ``.zip`` é POSIX relativo limpo."""
     if not name or "\\" in name or name.startswith("/") or ":" in name:
         return False
-    parts = PurePosixPath(name).parts
-    return ".." not in parts and "." not in parts
+    candidate = name[:-1] if is_dir and name.endswith("/") else name
+    parts = candidate.split("/")
+    return "." not in parts and ".." not in parts and "" not in parts
+
+
+def _validate_manifest_count_fields(
+    actual_mapping: Mapping[str, Any],
+    expected_counts: Mapping[str, int],
+    *,
+    section_label: str,
+    violations: list[str],
+) -> None:
+    """Compara contagens inteiras esperadas de uma seção do manifesto com o disco."""
+    for count_key in _MANIFEST_DISK_COUNT_KEYS:
+        expected_val = expected_counts[count_key]
+        actual_val = actual_mapping.get(count_key)
+        if (
+            isinstance(actual_val, bool)
+            or not isinstance(actual_val, int)
+            or actual_val != expected_val
+        ):
+            violations.append(
+                f"preprocessing_manifest.json: {section_label}.{count_key} ({actual_val!r}) "
+                f"diverge do observado em disco ({expected_val})."
+            )
+
+
+def _validate_manifest_against_disk(
+    manifest: Mapping[str, Any],
+    *,
+    split_summaries: Mapping[str, Mapping[str, int]],
+    totals: Mapping[str, int],
+    clips_by_split: Mapping[str, set[str]],
+    violations: list[str],
+) -> None:
+    """Valida consistência entre ``preprocessing_manifest.json`` e o conteúdo em disco."""
+    manifest_splits = manifest.get("splits")
+    if isinstance(manifest_splits, dict):
+        extra_splits = sorted(set(manifest_splits) - set(VALID_SPLITS))
+        if extra_splits:
+            violations.append(
+                "preprocessing_manifest.json: splits inesperados em 'splits': "
+                + ", ".join(extra_splits)
+            )
+        for split_name in VALID_SPLITS:
+            split_entry = manifest_splits.get(split_name)
+            if not isinstance(split_entry, dict):
+                violations.append(
+                    f"preprocessing_manifest.json: entrada 'splits.{split_name}' "
+                    "ausente ou inválida."
+                )
+                continue
+            _validate_manifest_count_fields(
+                split_entry,
+                split_summaries[split_name],
+                section_label=f"splits.{split_name}",
+                violations=violations,
+            )
+            expected_clips = sorted(clips_by_split[split_name])
+            actual_clips = split_entry.get("clip_ids")
+            if not isinstance(actual_clips, list) or actual_clips != expected_clips:
+                violations.append(
+                    f"preprocessing_manifest.json: splits.{split_name}.clip_ids diverge dos "
+                    "clipes observados em disco."
+                )
+
+    manifest_totals = manifest.get("totals")
+    if isinstance(manifest_totals, dict):
+        _validate_manifest_count_fields(
+            manifest_totals,
+            totals,
+            section_label="totals",
+            violations=violations,
+        )
+
+    manifest_selected = manifest.get("selected_clips_by_split")
+    if isinstance(manifest_selected, dict):
+        extra_selected = sorted(set(manifest_selected) - set(VALID_SPLITS))
+        if extra_selected:
+            violations.append(
+                "preprocessing_manifest.json: splits inesperados em 'selected_clips_by_split': "
+                + ", ".join(extra_selected)
+            )
+        for split_name in VALID_SPLITS:
+            if split_name not in manifest_selected:
+                violations.append(
+                    "preprocessing_manifest.json: entrada "
+                    f"'selected_clips_by_split.{split_name}' ausente."
+                )
+                continue
+            expected_clips = sorted(clips_by_split[split_name])
+            actual_clips = manifest_selected[split_name]
+            if not isinstance(actual_clips, list) or actual_clips != expected_clips:
+                violations.append(
+                    f"preprocessing_manifest.json: selected_clips_by_split.{split_name} "
+                    "diverge dos clipes observados em disco."
+                )
+
+
+def _validate_zip_manifest_contents(
+    zip_manifest: Mapping[str, Any],
+    *,
+    disk_manifest: Mapping[str, Any] | None,
+    violations: list[str],
+) -> None:
+    """Valida campos ``archive_*`` nulos e paridade com o manifesto em disco no ``.zip``."""
+    for field in _ARCHIVE_MANIFEST_FIELDS:
+        if field not in zip_manifest or zip_manifest[field] is not None:
+            violations.append(
+                f"preprocessing_manifest.json no .zip deve ter '{field}' igual a null "
+                f"(encontrado {zip_manifest.get(field)!r})."
+            )
+
+    if disk_manifest is not None:
+        archive_fields = set(_ARCHIVE_MANIFEST_FIELDS)
+        disk_non_archive = {k: v for k, v in disk_manifest.items() if k not in archive_fields}
+        zip_non_archive = {k: v for k, v in zip_manifest.items() if k not in archive_fields}
+        if zip_non_archive != disk_non_archive:
+            differing_keys = sorted(
+                key
+                for key in (set(disk_non_archive) | set(zip_non_archive))
+                if (key in disk_non_archive) != (key in zip_non_archive)
+                or disk_non_archive.get(key) != zip_non_archive.get(key)
+            )
+            violations.append(
+                "preprocessing_manifest.json no .zip diverge do manifesto em disco nos campos: "
+                + ", ".join(differing_keys)
+            )
 
 
 def _validate_zip_archive(
@@ -1606,9 +1751,15 @@ def _validate_zip_archive(
 
     try:
         with zipfile.ZipFile(archive_file, mode="r") as zf:
-            corrupt_member = zf.testzip()
-            if corrupt_member is not None:
-                violations.append(f"Membro corrompido no arquivo .zip: {corrupt_member}")
+            try:
+                corrupt_member = zf.testzip()
+            except _ZIP_READ_ERRORS as exc:
+                violations.append(
+                    f"Erro ao verificar integridade dos membros do .zip ({archive_file}): {exc}"
+                )
+            else:
+                if corrupt_member is not None:
+                    violations.append(f"Membro corrompido no arquivo .zip: {corrupt_member}")
 
             member_names: list[str] = []
             seen_names: set[str] = set()
@@ -1620,11 +1771,12 @@ def _validate_zip_archive(
                     violations.append(f"Membro duplicado no arquivo .zip: {name}")
                 seen_names.add(name)
 
-                if not _is_clean_posix_member_path(raw_name) or not _is_clean_posix_member_path(
-                    name
-                ):
+                is_dir_entry = info.is_dir()
+                if not _is_clean_posix_member_path(
+                    raw_name, is_dir=is_dir_entry
+                ) or not _is_clean_posix_member_path(name, is_dir=is_dir_entry):
                     violations.append(f"Membro .zip sem caminho POSIX relativo limpo: {raw_name!r}")
-                if info.is_dir():
+                if is_dir_entry:
                     violations.append(f"Entrada de diretório inesperada no .zip: {name!r}")
                     continue
 
@@ -1648,22 +1800,34 @@ def _validate_zip_archive(
                     violations.append(f"Membro obrigatório ausente na raiz do .zip: {root_file}")
 
             if "data.yaml" in member_set and data_yaml_bytes is not None:
-                if zf.read("data.yaml") != data_yaml_bytes:
-                    violations.append(
-                        "Conteúdo de data.yaml no .zip diverge do diretório derivado."
-                    )
+                try:
+                    zip_data_yaml = zf.read("data.yaml")
+                except _ZIP_READ_ERRORS as exc:
+                    violations.append(f"data.yaml ilegível no .zip ({archive_file}): {exc}")
+                else:
+                    if zip_data_yaml != data_yaml_bytes:
+                        violations.append(
+                            "Conteúdo de data.yaml no .zip diverge do diretório derivado."
+                        )
 
             if "preprocessing_manifest.json" in member_set:
                 try:
                     zip_manifest = json.loads(
                         zf.read("preprocessing_manifest.json").decode("utf-8")
                     )
+                except (json.JSONDecodeError, UnicodeDecodeError, *_ZIP_READ_ERRORS) as exc:
+                    violations.append(f"preprocessing_manifest.json inválido no .zip: {exc}")
+                else:
                     if not isinstance(zip_manifest, dict):
                         violations.append(
                             "preprocessing_manifest.json no .zip não é um objeto JSON."
                         )
-                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                    violations.append(f"preprocessing_manifest.json inválido no .zip: {exc}")
+                    else:
+                        _validate_zip_manifest_contents(
+                            zip_manifest,
+                            disk_manifest=manifest,
+                            violations=violations,
+                        )
 
             expected_all = expected_split_members | {"data.yaml", "preprocessing_manifest.json"}
             missing_members = sorted(expected_all - member_set)
@@ -1678,7 +1842,7 @@ def _validate_zip_archive(
                     f"Paridade .zip violada: membros extras no .zip: {extra_members[:5]}"
                     + (f" (+{len(extra_members) - 5})" if len(extra_members) > 5 else "")
                 )
-    except (zipfile.BadZipFile, OSError) as exc:
+    except _ZIP_READ_ERRORS as exc:
         violations.append(f"Arquivo .zip inválido ou ilegível ({archive_file}): {exc}")
         return archive_size_bytes, None
 
@@ -1738,6 +1902,19 @@ def validate_yolo_dataset(
                 f"{', '.join(overlap)}"
             )
 
+    totals = {
+        key: sum(split_summaries[split_name][key] for split_name in VALID_SPLITS)
+        for key in _MANIFEST_DISK_COUNT_KEYS
+    }
+    if manifest is not None:
+        _validate_manifest_against_disk(
+            manifest,
+            split_summaries=split_summaries,
+            totals=totals,
+            clips_by_split=clips_by_split,
+            violations=violations,
+        )
+
     archive_checked = archive_path is not None
     archive_size_bytes: int | None = None
     archive_sha256: str | None = None
@@ -1758,10 +1935,6 @@ def validate_yolo_dataset(
             f"({len(violations)} violação(ões)):\n{bullet_list}"
         )
 
-    totals = {
-        key: sum(split_summaries[split_name][key] for split_name in VALID_SPLITS)
-        for key in ("clips", "sampled_frames", "boxes", "empty_label_frames")
-    }
     return {
         "valid": True,
         "splits": split_summaries,
@@ -1854,12 +2027,16 @@ def _format_cli_summary(
     archive_size_bytes = manifest.get("archive_size_bytes")
     archive_size_mb = (
         f"{archive_size_bytes / (1024 * 1024):.2f} MB"
-        if isinstance(archive_size_bytes, int)
+        if isinstance(archive_size_bytes, int) and not isinstance(archive_size_bytes, bool)
         else "N/A"
     )
     max_archive_mb = max_archive_bytes / (1024 * 1024)
     contingency_applied = bool(manifest.get("contingency_applied", False))
     contingency_note = manifest.get("contingency_note")
+    clamped_boxes = totals.get("clamped_boxes")
+    dropped_boxes = totals.get("dropped_degenerate_boxes")
+    clamped_boxes_str = "N/A" if clamped_boxes is None else str(clamped_boxes)
+    dropped_boxes_str = "N/A" if dropped_boxes is None else str(dropped_boxes)
 
     lines = [
         "=== Pré-processamento local do CVB (YOLO) ===",
@@ -1881,8 +2058,8 @@ def _format_cli_summary(
             f"  - quadros_brutos: {totals['raw_frames']}",
             f"  - quadros_amostrados: {totals['sampled_frames']}",
             f"  - caixas: {totals['boxes']}",
-            f"  - caixas_clampadas: {totals['clamped_boxes']}",
-            f"  - caixas_degeneradas_descartadas: {totals['dropped_degenerate_boxes']}",
+            f"  - caixas_clampadas: {clamped_boxes_str}",
+            f"  - caixas_degeneradas_descartadas: {dropped_boxes_str}",
             f"  - quadros_vazios: {totals['empty_label_frames']}",
             "Pacote:",
             f"  - arquivo: {manifest.get('archive_path')}",
