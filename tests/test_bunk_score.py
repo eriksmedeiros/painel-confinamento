@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
+import mlflow
 import pandas as pd
 import pytest
 import timm
@@ -41,6 +43,20 @@ from models.bunk_score import (
     predict_batch,
     predict_image,
     save_bunk_score_checkpoint,
+)
+from train.train_bunk_score import (
+    DEFAULT_CHECKPOINTS_DIR,
+    DEFAULT_OUTPUT_DIR,
+    PREDICTIONS_CSV_COLUMNS,
+    VAL_F1_MACRO_GATE,
+    TrainConfig,
+    _ensure_no_test_split,
+    build_comparison_summary,
+    compare_approaches,
+    compute_bunk_score_metrics,
+    format_comparison_markdown,
+    main,
+    train_and_validate,
 )
 
 
@@ -745,3 +761,432 @@ class TestInferenceAndCheckpoints:
         preds_aligned = predict_batch(model, batch, device="cpu")
         assert len(preds_aligned) == 2
         assert moved_to == [torch.device("cpu")]
+
+
+def _build_synthetic_train_val_dataset(tmp_path: Path) -> tuple[Path, Path]:
+    """Cria splits sintéticos train/val cobrindo todas as 6 classes SDSU e 2 fazendas."""
+    fbsi_dir = tmp_path / "fbsi_smoke"
+    splits_dir = tmp_path / "splits_smoke"
+    fbsi_dir.mkdir(parents=True, exist_ok=True)
+    splits_dir.mkdir(parents=True, exist_ok=True)
+
+    for split_name in ("train", "val"):
+        rows: list[dict[str, object]] = []
+        for idx, score in enumerate(SDSU_SCORES):
+            for farm in (1, 2):
+                name_id = f"{split_name}_c{idx}_f{farm}"
+                rel_path = f"dataset/{split_name}/{name_id}.jpg"
+                rows.append(
+                    {
+                        "name_id": name_id,
+                        "image_path": rel_path,
+                        "score": score,
+                        "farm": farm,
+                        "adjustment": "0",
+                        "split": split_name,
+                    }
+                )
+                img_path = fbsi_dir / Path(rel_path)
+                img_path.parent.mkdir(parents=True, exist_ok=True)
+                color = (40 + idx * 30, 80 + farm * 25, 60 + idx * 20)
+                Image.new("RGB", (64, 64), color=color).save(img_path)
+
+        df = pd.DataFrame(rows, columns=list(FBSI_COLUMNS))
+        df.to_csv(splits_dir / f"fbsi_{split_name}.csv", index=False, lineterminator="\n")
+
+    return fbsi_dir, splits_dir
+
+
+class TestComputeBunkScoreMetrics:
+    def test_constants(self) -> None:
+        assert VAL_F1_MACRO_GATE == pytest.approx(0.85)
+        assert DEFAULT_CHECKPOINTS_DIR == Path("checkpoints/modulo_a")
+        assert DEFAULT_OUTPUT_DIR == Path("outputs/modulo_a")
+        assert PREDICTIONS_CSV_COLUMNS == (
+            "name_id",
+            "farm",
+            "true_score",
+            "pred_score",
+            "confidence",
+            "prob_0.0",
+            "prob_0.5",
+            "prob_1.0",
+            "prob_2.0",
+            "prob_3.0",
+            "prob_4.0",
+        )
+
+    def test_perfect_predictions_all_classes_and_farms(self) -> None:
+        y_true = [0, 1, 2, 3, 4, 5]
+        y_pred = [0, 1, 2, 3, 4, 5]
+        farms = [2, 1, 2, 1, 2, 1]
+
+        metrics = compute_bunk_score_metrics(y_true, y_pred, farms=farms)
+        assert metrics["accuracy"] == pytest.approx(1.0)
+        assert metrics["f1_macro"] == pytest.approx(1.0)
+        assert metrics["mae_ordinal"] == pytest.approx(0.0)
+        assert list(metrics["f1_per_class"].keys()) == ["0.0", "0.5", "1.0", "2.0", "3.0", "4.0"]
+        assert all(v == pytest.approx(1.0) for v in metrics["f1_per_class"].values())
+        assert len(metrics["confusion_matrix"]) == 6
+        assert all(len(row) == 6 for row in metrics["confusion_matrix"])
+        assert [metrics["confusion_matrix"][i][i] for i in range(6)] == [1, 1, 1, 1, 1, 1]
+        assert list(metrics["per_farm"].keys()) == ["1", "2"]
+        assert metrics["per_farm"]["1"] == {"count": 3, "accuracy": 1.0, "mae_ordinal": 0.0}
+        assert metrics["per_farm"]["2"] == {"count": 3, "accuracy": 1.0, "mae_ordinal": 0.0}
+
+    def test_ordinal_step_mae_and_per_farm_breakdown(self) -> None:
+        # 0->1 (0.0->0.5) = 1 degrau; 0->5 (0.0->4.0) = 5 degraus; 2->2 = 0; 5->4 = 1
+        y_true = [0, 0, 2, 5]
+        y_pred = [1, 5, 2, 4]
+        farms = [2, 1, 2, 1]
+
+        metrics = compute_bunk_score_metrics(y_true, y_pred, farms=farms)
+        assert metrics["accuracy"] == pytest.approx(0.25)
+        assert metrics["mae_ordinal"] == pytest.approx(7.0 / 4.0)
+        assert metrics["f1_per_class"]["1.0"] == pytest.approx(1.0)
+        assert metrics["f1_per_class"]["0.0"] == pytest.approx(0.0)
+        assert metrics["confusion_matrix"][0][1] == 1
+        assert metrics["confusion_matrix"][0][5] == 1
+        assert metrics["confusion_matrix"][2][2] == 1
+        assert metrics["confusion_matrix"][5][4] == 1
+        assert list(metrics["per_farm"].keys()) == ["1", "2"]
+        assert metrics["per_farm"]["1"] == {
+            "count": 2,
+            "accuracy": pytest.approx(0.0),
+            "mae_ordinal": pytest.approx(3.0),
+        }
+        assert metrics["per_farm"]["2"] == {
+            "count": 2,
+            "accuracy": pytest.approx(0.5),
+            "mae_ordinal": pytest.approx(0.5),
+        }
+
+    def test_farms_none_returns_empty_per_farm(self) -> None:
+        metrics = compute_bunk_score_metrics([0, 1], [0, 1], farms=None)
+        assert metrics["per_farm"] == {}
+
+    @pytest.mark.parametrize(
+        ("y_true", "y_pred", "farms"),
+        [
+            ([], [], None),
+            ([0, 1], [0], None),
+            ([0, 1], [0, 1], [1]),
+            ([-1, 0], [0, 0], None),
+            ([0, 6], [0, 0], None),
+            ([0, 1], [0, 6], None),
+        ],
+    )
+    def test_invalid_inputs_raise_value_error(
+        self, y_true: list[int], y_pred: list[int], farms: list[int] | None
+    ) -> None:
+        with pytest.raises(ValueError):
+            compute_bunk_score_metrics(y_true, y_pred, farms=farms)
+
+
+class TestComparisonAndMarkdown:
+    @staticmethod
+    def _mock_result(
+        mode: str,
+        *,
+        accuracy: float,
+        f1_macro: float,
+        mae_ordinal: float,
+        f1_per_class: dict[str, float],
+        per_farm: dict[str, dict[str, float | int]],
+    ) -> dict[str, object]:
+        return {
+            "mode": mode,
+            "backbone": "resnet50",
+            "best_epoch": 5,
+            "best_metrics": {
+                "accuracy": accuracy,
+                "f1_macro": f1_macro,
+                "mae_ordinal": mae_ordinal,
+                "f1_per_class": f1_per_class,
+                "confusion_matrix": [[1 if i == j else 0 for j in range(6)] for i in range(6)],
+                "per_farm": per_farm,
+            },
+            "checkpoint_path": f"checkpoints/modulo_a/resnet50_{mode}_seed42_best.pt",
+            "predictions_csv_path": f"outputs/modulo_a/val_predictions_{mode}.csv",
+            "run_id": f"run_{mode}",
+        }
+
+    def test_build_comparison_summary_tiebreak_and_gate_pass(self) -> None:
+        f1_map = {"0.0": 0.90, "0.5": 0.88, "1.0": 0.87, "2.0": 0.86, "3.0": 0.85, "4.0": 0.86}
+        farms = {"1": {"count": 10, "accuracy": 0.90, "mae_ordinal": 0.10}}
+        results = {
+            "multiclass": self._mock_result(
+                "multiclass",
+                accuracy=0.88,
+                f1_macro=0.87,
+                mae_ordinal=0.22,
+                f1_per_class=f1_map,
+                per_farm=farms,
+            ),
+            "ordinal": self._mock_result(
+                "ordinal",
+                accuracy=0.88,
+                f1_macro=0.87,
+                mae_ordinal=0.14,
+                f1_per_class=f1_map,
+                per_farm=farms,
+            ),
+        }
+
+        summary = build_comparison_summary(results, f1_gate=VAL_F1_MACRO_GATE)
+        assert summary["best_mode"] == "ordinal"
+        assert summary["best_f1_macro"] == pytest.approx(0.87)
+        assert summary["gate_threshold"] == pytest.approx(0.85)
+        assert summary["gate_passed"] is True
+        assert "0.85" in summary["diagnostic_note"]
+
+        md = format_comparison_markdown(summary)
+        assert "Aprovado" in md
+        assert "multiclass" in md
+        assert "ordinal" in md
+        assert "ADR-0001" in md
+        assert "val_predictions_ordinal.csv" in md
+        assert "Issue #6" in md
+
+    def test_build_comparison_summary_gate_fail_includes_formal_diagnostic(self) -> None:
+        results = {
+            "multiclass": self._mock_result(
+                "multiclass",
+                accuracy=0.72,
+                f1_macro=0.68,
+                mae_ordinal=0.45,
+                f1_per_class={
+                    "0.0": 0.85,
+                    "0.5": 0.60,
+                    "1.0": 0.78,
+                    "2.0": 0.75,
+                    "3.0": 0.55,
+                    "4.0": 0.55,
+                },
+                per_farm={
+                    "1": {"count": 20, "accuracy": 0.80, "mae_ordinal": 0.25},
+                    "2": {"count": 10, "accuracy": 0.55, "mae_ordinal": 0.70},
+                },
+            ),
+            "ordinal": self._mock_result(
+                "ordinal",
+                accuracy=0.70,
+                f1_macro=0.65,
+                mae_ordinal=0.40,
+                f1_per_class={
+                    "0.0": 0.82,
+                    "0.5": 0.55,
+                    "1.0": 0.75,
+                    "2.0": 0.70,
+                    "3.0": 0.53,
+                    "4.0": 0.55,
+                },
+                per_farm={
+                    "1": {"count": 20, "accuracy": 0.78, "mae_ordinal": 0.28},
+                    "2": {"count": 10, "accuracy": 0.50, "mae_ordinal": 0.65},
+                },
+            ),
+        }
+
+        summary = build_comparison_summary(results, f1_gate=VAL_F1_MACRO_GATE)
+        assert summary["best_mode"] == "multiclass"
+        assert summary["gate_passed"] is False
+        assert "3.0" in summary["diagnostic_note"] or "4.0" in summary["diagnostic_note"]
+        assert "2" in summary["diagnostic_note"]
+
+        md = format_comparison_markdown(summary)
+        assert "Abaixo do limiar" in md
+        assert "0.0" in md and "4.0" in md
+        assert "val_predictions_multiclass.csv" in md
+
+
+class TestTestSplitIsolationGuard:
+    @pytest.mark.parametrize(
+        ("train_split", "val_split"),
+        [
+            ("train", "test"),
+            ("test", "val"),
+            ("test", "test"),
+            ("val", "val"),
+            ("train", "train"),
+        ],
+    )
+    def test_ensure_no_test_split_rejects_invalid_splits(
+        self, train_split: str, val_split: str
+    ) -> None:
+        with pytest.raises(ValueError, match="RNF02|test|train|val"):
+            _ensure_no_test_split(train_split, val_split)
+
+    def test_train_and_compare_block_test_split_before_io_or_mlflow(self, tmp_path: Path) -> None:
+        mlruns_dir = tmp_path / "mlruns_blocked"
+        missing_dir = tmp_path / "nao_existe"
+
+        with pytest.raises(ValueError, match="RNF02|test"):
+            train_and_validate(
+                TrainConfig(
+                    fbsi_dir=missing_dir,
+                    splits_dir=missing_dir,
+                    tracking_uri=mlruns_dir.resolve().as_uri(),
+                    val_split="test",
+                )
+            )
+        assert not mlruns_dir.exists()
+
+        with pytest.raises(ValueError, match="RNF02|test"):
+            compare_approaches(
+                fbsi_dir=missing_dir,
+                splits_dir=missing_dir,
+                tracking_uri=mlruns_dir.resolve().as_uri(),
+                val_split="test",
+            )
+        assert not mlruns_dir.exists()
+
+        with pytest.raises(ValueError, match="RNF02|test"):
+            main(
+                [
+                    "--fbsi-dir",
+                    str(missing_dir),
+                    "--splits-dir",
+                    str(missing_dir),
+                    "--val-split",
+                    "test",
+                ]
+            )
+
+
+class TestTrainAndCompareSmoke:
+    def test_compare_approaches_one_epoch_cpu_smoke(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        fbsi_dir, splits_dir = _build_synthetic_train_val_dataset(tmp_path)
+        checkpoints_dir = tmp_path / "checkpoints" / "modulo_a"
+        output_dir = tmp_path / "outputs" / "modulo_a"
+        mlruns_dir = tmp_path / "mlruns"
+        tracking_uri = mlruns_dir.resolve().as_uri()
+
+        summary = compare_approaches(
+            fbsi_dir=fbsi_dir,
+            splits_dir=splits_dir,
+            backbone="resnet18",
+            pretrained=False,
+            image_size=64,
+            epochs=1,
+            batch_size=4,
+            lr=1e-3,
+            seed=42,
+            checkpoints_dir=checkpoints_dir,
+            output_dir=output_dir,
+            tracking_uri=tracking_uri,
+            device="cpu",
+        )
+
+        assert set(summary["models"].keys()) == {"multiclass", "ordinal"}
+        assert summary["best_mode"] in {"multiclass", "ordinal"}
+        assert summary["gate_threshold"] == pytest.approx(VAL_F1_MACRO_GATE)
+
+        # Checkpoints salvos fora do MLflow e carregáveis offline
+        for mode in ("multiclass", "ordinal"):
+            model_info = summary["models"][mode]
+            ckpt_path = Path(model_info["checkpoint_path"])
+            assert ckpt_path.is_file()
+            assert checkpoints_dir in ckpt_path.parents
+
+            loaded_model, metadata = load_bunk_score_checkpoint(ckpt_path, device="cpu")
+            assert loaded_model.backbone_name == "resnet18"
+            assert loaded_model.mode == mode
+            assert metadata["seed"] == 42
+            assert metadata["best_epoch"] == 1
+
+            # Predições CSV de validação com contrato exato (ADR-0007)
+            pred_csv = Path(model_info["predictions_csv_path"])
+            assert pred_csv == output_dir / f"val_predictions_{mode}.csv"
+            assert pred_csv.is_file()
+            pred_df = pd.read_csv(pred_csv)
+            assert tuple(pred_df.columns) == PREDICTIONS_CSV_COLUMNS
+            assert len(pred_df) == 12
+            prob_cols = [c for c in PREDICTIONS_CSV_COLUMNS if c.startswith("prob_")]
+            prob_sums = pred_df[prob_cols].sum(axis=1)
+            assert all(abs(s - 1.0) < 1e-4 for s in prob_sums)
+            assert bool(((pred_df["confidence"] >= 0.0) & (pred_df["confidence"] <= 1.0)).all())
+
+        # ZERO arquivos .pt/.pth dentro de mlruns/
+        weight_artifacts = list(mlruns_dir.rglob("*.pt")) + list(mlruns_dir.rglob("*.pth"))
+        assert weight_artifacts == []
+
+        # Verifica registro no MLflow
+        mlflow.set_tracking_uri(tracking_uri)
+        runs_df = mlflow.search_runs(experiment_names=["modulo-a-cocho"])
+        assert len(runs_df) == 2
+        assert set(runs_df["tags.mode"].tolist()) == {"multiclass", "ordinal"}
+        assert set(runs_df["tags.backbone"].tolist()) == {"resnet18"}
+        assert set(runs_df["tags.split"].tolist()) == {"val"}
+        for metric_col in (
+            "metrics.train_loss",
+            "metrics.val_loss",
+            "metrics.val_accuracy",
+            "metrics.val_f1_macro",
+            "metrics.val_mae_ordinal",
+        ):
+            assert metric_col in runs_df.columns
+            assert runs_df[metric_col].notna().all()
+
+        # Artefatos comparativos JSON + Markdown
+        json_path = output_dir / "validation_comparison.json"
+        md_path = output_dir / "validation_comparison.md"
+        assert json_path.is_file()
+        assert md_path.is_file()
+        loaded_summary = json.loads(json_path.read_text(encoding="utf-8"))
+        assert loaded_summary["best_mode"] == summary["best_mode"]
+        md_text = md_path.read_text(encoding="utf-8")
+        assert "multiclass" in md_text and "ordinal" in md_text
+
+    def test_cli_single_mode_with_differential_lr_and_no_class_weights(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        fbsi_dir, splits_dir = _build_synthetic_train_val_dataset(tmp_path)
+        checkpoints_dir = tmp_path / "cli_ckpts"
+        output_dir = tmp_path / "cli_out"
+        mlruns_dir = tmp_path / "cli_mlruns"
+
+        exit_code = main(
+            [
+                "--fbsi-dir",
+                str(fbsi_dir),
+                "--splits-dir",
+                str(splits_dir),
+                "--mode",
+                "multiclass",
+                "--backbone",
+                "resnet18",
+                "--no-pretrained",
+                "--image-size",
+                "64",
+                "--epochs",
+                "1",
+                "--batch-size",
+                "4",
+                "--lr",
+                "1e-3",
+                "--backbone-lr",
+                "1e-4",
+                "--class-weights",
+                "none",
+                "--seed",
+                "7",
+                "--checkpoints-dir",
+                str(checkpoints_dir),
+                "--output-dir",
+                str(output_dir),
+                "--tracking-uri",
+                mlruns_dir.resolve().as_uri(),
+                "--device",
+                "cpu",
+            ]
+        )
+
+        assert exit_code == 0
+        assert (output_dir / "val_predictions_multiclass.csv").is_file()
+        assert list(checkpoints_dir.glob("*.pt"))
+        assert list(mlruns_dir.rglob("*.pt")) == []
