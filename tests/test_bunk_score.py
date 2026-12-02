@@ -50,6 +50,7 @@ from train.train_bunk_score import (
     PREDICTIONS_CSV_COLUMNS,
     VAL_F1_MACRO_GATE,
     TrainConfig,
+    _build_arg_parser,
     _ensure_no_test_split,
     build_comparison_summary,
     compare_approaches,
@@ -728,6 +729,15 @@ class TestInferenceAndCheckpoints:
         with pytest.raises(FileNotFoundError):
             load_bunk_score_checkpoint(tmp_path / "missing.pt", device="cpu")
 
+    def test_predict_batch_and_predict_image_reject_invalid_inputs(self) -> None:
+        model = BunkScoreModel(backbone="resnet18", mode="multiclass", pretrained=False)
+        with pytest.raises(ValueError, match="3 ou 4"):
+            predict_batch(model, torch.zeros(3, 64), device="cpu")
+        with pytest.raises(ValueError, match="3 ou 4"):
+            predict_batch(model, torch.zeros(1, 1, 3, 64, 64), device="cpu")
+        with pytest.raises(TypeError, match="PIL.Image.Image"):
+            predict_image(model, 123, device="cpu")  # type: ignore[arg-type]
+
     def test_predict_batch_aligns_model_device_when_different(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -999,6 +1009,28 @@ class TestComparisonAndMarkdown:
         assert "0.0" in md and "4.0" in md
         assert "val_predictions_multiclass.csv" in md
 
+    def test_build_comparison_summary_gate_exact_threshold_and_empty_guard(self) -> None:
+        f1_map = {"0.0": 0.85, "0.5": 0.85, "1.0": 0.85, "2.0": 0.85, "3.0": 0.85, "4.0": 0.85}
+        farms = {"1": {"count": 6, "accuracy": 0.85, "mae_ordinal": 0.15}}
+        summary = build_comparison_summary(
+            {
+                "ordinal": self._mock_result(
+                    "ordinal",
+                    accuracy=0.85,
+                    f1_macro=0.85,
+                    mae_ordinal=0.15,
+                    f1_per_class=f1_map,
+                    per_farm=farms,
+                )
+            },
+            f1_gate=VAL_F1_MACRO_GATE,
+        )
+        assert summary["gate_passed"] is True
+        assert "Aprovado" in format_comparison_markdown(summary)
+
+        with pytest.raises(ValueError):
+            build_comparison_summary({})
+
 
 class TestTestSplitIsolationGuard:
     @pytest.mark.parametrize(
@@ -1052,6 +1084,57 @@ class TestTestSplitIsolationGuard:
                     "test",
                 ]
             )
+
+        for flag in ("--eval-split", "--train-split"):
+            with pytest.raises(ValueError, match="RNF02|test"):
+                main(
+                    [
+                        "--fbsi-dir",
+                        str(missing_dir),
+                        "--splits-dir",
+                        str(missing_dir),
+                        flag,
+                        "test",
+                    ]
+                )
+
+    @pytest.mark.parametrize(
+        "bad_kwargs",
+        [
+            {"mode": "invalid"},
+            {"class_weights_mode": "invalid"},
+            {"epochs": 0},
+            {"batch_size": 0},
+        ],
+    )
+    def test_train_and_validate_rejects_invalid_config(
+        self, tmp_path: Path, bad_kwargs: dict[str, object]
+    ) -> None:
+        missing_dir = tmp_path / "nao_existe"
+        with pytest.raises(ValueError):
+            train_and_validate(
+                TrainConfig(
+                    fbsi_dir=missing_dir,
+                    splits_dir=missing_dir,
+                    **bad_kwargs,  # type: ignore[arg-type]
+                )
+            )
+
+    def test_cli_arg_parser_defaults(self, tmp_path: Path) -> None:
+        args = _build_arg_parser().parse_args(["--fbsi-dir", str(tmp_path)])
+        assert args.fbsi_dir == tmp_path
+        assert args.mode == "compare"
+        assert args.backbone == "resnet50"
+        assert args.no_pretrained is False
+        assert args.image_size == 224
+        assert args.epochs == 30
+        assert args.batch_size == 32
+        assert args.lr == pytest.approx(3e-4)
+        assert args.backbone_lr is None
+        assert args.class_weights == "balanced"
+        assert args.seed == 42
+        assert args.train_split == "train"
+        assert args.val_split == "val"
 
 
 class TestTrainAndCompareSmoke:

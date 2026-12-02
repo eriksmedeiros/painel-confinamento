@@ -40,8 +40,8 @@ jobs:
 
       - name: Instalar dependências de teste (CPU)
         run: |
-          pip install --index-url https://download.pytorch.org/whl/cpu torch
-          pip install numpy pandas scikit-learn pillow pytest
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install timm mlflow numpy pandas scikit-learn pillow pytest
 
       - name: Executar testes automatizados
         run: pytest -v
