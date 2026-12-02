@@ -203,7 +203,11 @@ def predict_batch(
             f"Tensor de imagens deve ter 3 ou 4 dimensões; recebido shape={tuple(images.shape)}."
         )
 
-    target_device = torch.device(device) if device is not None else next(model.parameters()).device
+    model_device = next(model.parameters()).device
+    target_device = torch.device(device) if device is not None else model_device
+    if device is not None and model_device != target_device:
+        model.to(target_device)
+
     was_training = model.training
     model.eval()
     try:

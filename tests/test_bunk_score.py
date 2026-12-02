@@ -711,3 +711,37 @@ class TestInferenceAndCheckpoints:
     def test_load_missing_checkpoint_raises_file_not_found(self, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError):
             load_bunk_score_checkpoint(tmp_path / "missing.pt", device="cpu")
+
+    def test_predict_batch_aligns_model_device_when_different(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        torch.manual_seed(31)
+        model = BunkScoreModel(backbone="resnet18", mode="multiclass", pretrained=False)
+        batch = torch.randn(2, 3, 64, 64)
+
+        moved_to: list[torch.device] = []
+        real_to = model.to
+
+        def spy_to(*args: object, **kwargs: object) -> BunkScoreModel:
+            if args:
+                moved_to.append(torch.device(args[0]))  # type: ignore[arg-type]
+            elif "device" in kwargs and kwargs["device"] is not None:
+                moved_to.append(torch.device(kwargs["device"]))  # type: ignore[arg-type]
+            return real_to(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(model, "to", spy_to)
+
+        # Mesmo dispositivo (cpu -> cpu): não precisa mover o modelo
+        preds_same = predict_batch(model, batch, device="cpu")
+        assert len(preds_same) == 2
+        assert moved_to == []
+
+        # Simula modelo atualmente em cuda:0 sendo chamado com device="cpu"
+        class _FakeParam:
+            device = torch.device("cuda:0")
+
+        monkeypatch.setattr(model, "parameters", lambda recurse=True: iter([_FakeParam()]))
+
+        preds_aligned = predict_batch(model, batch, device="cpu")
+        assert len(preds_aligned) == 2
+        assert moved_to == [torch.device("cpu")]
