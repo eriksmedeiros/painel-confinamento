@@ -40,8 +40,16 @@ jobs:
 
       - name: Instalar dependências de teste (CPU)
         run: |
-          pip install --index-url https://download.pytorch.org/whl/cpu torch
-          pip install numpy pandas scikit-learn pillow pytest
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install "timm>=1.0,<2" "mlflow>=3.18,<4" numpy pandas scikit-learn pillow pytest
 
       - name: Executar testes automatizados
         run: pytest -v
+
+      - name: Smoke test do validador de ambiente (CPU + MLflow real)
+        run: |
+          python -m train.validate_colab_env \
+            --allow-cpu \
+            --skip-deps \
+            --local-dir /tmp/ci_mlruns \
+            --json-out /tmp/ci_env_report.json

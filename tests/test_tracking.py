@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from train import tracking
 
 
@@ -237,6 +239,45 @@ class TestMlflowConfiguration(unittest.TestCase):
                 }
             )
             fake_mlflow.log_params.assert_called_once_with({"model": "resnet50", "lr": 1e-4})
+
+
+def test_real_mlflow_file_store_roundtrip(tmp_path: Path) -> None:
+    """Teste de integração real com MLflow em modo file:// (executado no CI e no Colab)."""
+    mlflow = pytest.importorskip("mlflow")
+
+    missing_drive = tmp_path / "drive_nao_montado"
+    local_mlruns = tmp_path / "mlruns_real"
+
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("MLFLOW_TRACKING_URI", None)
+        os.environ.pop("MLFLOW_ALLOW_FILE_STORE", None)
+
+        with tracking.start_experiment_run(
+            "ci-integration-smoke",
+            run_name="real-file-store-roundtrip",
+            seed=42,
+            split="val",
+            params={"source": "ci"},
+            drive_mount=missing_drive,
+            local_dir=local_mlruns,
+        ) as run:
+            mlflow.log_metrics({"smoke_ok": 1.0}, step=1)
+            run_id = run.info.run_id
+
+        df = tracking.load_runs_dataframe(
+            "ci-integration-smoke",
+            drive_mount=missing_drive,
+            local_dir=local_mlruns,
+        )
+        assert os.environ.get("MLFLOW_ALLOW_FILE_STORE") == "true"
+
+    assert local_mlruns.is_dir()
+    assert run_id in set(df["run_id"])
+    row = df.loc[df["run_id"] == run_id].iloc[0]
+    assert row["tags.seed"] == "42"
+    assert row["tags.split"] == "val"
+    assert row["tags.environment"] == "local"
+    assert float(row["metrics.smoke_ok"]) == 1.0
 
 
 if __name__ == "__main__":
