@@ -46,6 +46,36 @@ def is_colab_drive_mounted(drive_mount: Path = DEFAULT_DRIVE_MOUNT) -> bool:
     return drive_mount.exists()
 
 
+def ensure_drive_workspace(
+    drive_mount: Path = DEFAULT_DRIVE_MOUNT,
+    project_dirname: str = DEFAULT_PROJECT_DIRNAME,
+    *,
+    require_drive: bool = False,
+) -> dict[str, Path]:
+    """Garante a estrutura de diretórios do projeto no Google Drive (ou raiz customizada).
+
+    Cria de forma idempotente `dados/`, `checkpoints/` e `mlflow/mlruns/` sob
+    `<drive_mount>/<project_dirname>`. Quando `require_drive=True`, exige que
+    `drive_mount` já exista antes de criar os subdiretórios.
+    """
+    if require_drive and not is_colab_drive_mounted(drive_mount):
+        raise FileNotFoundError(
+            f"Google Drive não está montado no caminho esperado: {drive_mount}."
+        )
+
+    root = drive_mount / project_dirname
+    paths = {
+        "root": root,
+        "dados": root / "dados",
+        "checkpoints": root / "checkpoints",
+        "mlruns": root / MLFLOW_RELATIVE_DIR,
+    }
+    for directory in (paths["dados"], paths["checkpoints"], paths["mlruns"]):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    return paths
+
+
 def resolve_tracking_uri(
     drive_mount: Path = DEFAULT_DRIVE_MOUNT,
     project_dirname: str = DEFAULT_PROJECT_DIRNAME,
