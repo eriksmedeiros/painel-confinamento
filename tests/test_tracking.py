@@ -181,6 +181,7 @@ class TestMlflowConfiguration(unittest.TestCase):
                     os.environ["MLFLOW_EXPERIMENT_NAME"],
                     tracking.EXPERIMENT_MODULO_B,
                 )
+                self.assertEqual(os.environ["MLFLOW_ALLOW_FILE_STORE"], "true")
                 expected_dir = fake_drive / "painel-confinamento" / "mlflow" / "mlruns"
                 self.assertTrue(expected_dir.is_dir())
 

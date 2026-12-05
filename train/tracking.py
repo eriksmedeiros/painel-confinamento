@@ -28,10 +28,12 @@ def _get_mlflow() -> Any:
 
 
 def _ensure_local_file_uri_dir(tracking_uri: str) -> None:
-    """Garante que o diretório exista quando a tracking URI usa o esquema file://."""
+    """Garante o diretório e opt-in do file store (MLflow 3.18+) quando a URI usa file://."""
     parsed = urlparse(tracking_uri)
     if parsed.scheme != "file":
         return
+
+    os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
 
     raw_path = unquote(parsed.path)
     # No Windows, urlparse("file:///C:/foo").path retorna "/C:/foo".
