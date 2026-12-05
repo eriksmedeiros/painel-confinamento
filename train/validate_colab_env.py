@@ -216,7 +216,15 @@ def validate_environment(
             "missing": [],
         }
     else:
-        deps_report = check_dependencies(requirements_path)
+        try:
+            deps_report = check_dependencies(requirements_path)
+        except OSError as exc:
+            deps_report = {
+                "ok": False,
+                "installed": {},
+                "missing": [],
+                "error": str(exc),
+            }
 
     if not allow_cpu:
         try:
@@ -255,24 +263,29 @@ def validate_environment(
             "paths": {"mlruns": str(local_dir.resolve())},
         }
 
-    try:
-        mlflow_report = run_mlflow_smoke_test(
-            seed=seed,
-            drive_mount=drive_mount,
-            project_dirname=project_dirname,
-            local_dir=local_dir,
-        )
-    except Exception as exc:  # noqa: BLE001
-        mlflow_report = {"ok": False, "error": str(exc)}
+    if not allow_cpu and not workspace_report["ok"]:
+        strict_error = "Workspace no Google Drive indisponível em modo estrito."
+        mlflow_report: dict[str, Any] = {"ok": False, "error": strict_error}
+        ultralytics_report: dict[str, Any] = {"ok": False, "error": strict_error}
+    else:
+        try:
+            mlflow_report = run_mlflow_smoke_test(
+                seed=seed,
+                drive_mount=drive_mount,
+                project_dirname=project_dirname,
+                local_dir=local_dir,
+            )
+        except Exception as exc:  # noqa: BLE001
+            mlflow_report = {"ok": False, "error": str(exc)}
 
-    try:
-        ultralytics_report = check_ultralytics_mlflow(
-            drive_mount=drive_mount,
-            project_dirname=project_dirname,
-            local_dir=local_dir,
-        )
-    except Exception as exc:  # noqa: BLE001
-        ultralytics_report = {"ok": False, "error": str(exc)}
+        try:
+            ultralytics_report = check_ultralytics_mlflow(
+                drive_mount=drive_mount,
+                project_dirname=project_dirname,
+                local_dir=local_dir,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ultralytics_report = {"ok": False, "error": str(exc)}
 
     overall_ok = all(
         (
@@ -332,6 +345,8 @@ def format_markdown_report(report: dict[str, Any]) -> str:
 
     if deps.get("skipped"):
         lines.append("- **Verificação ignorada:** `True` (`--skip-deps`)")
+    elif "error" in deps:
+        lines.append(f"- **Erro:** {deps['error']}")
     else:
         installed = deps.get("installed", {})
         missing = deps.get("missing", [])

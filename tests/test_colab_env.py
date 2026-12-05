@@ -354,6 +354,21 @@ class TestValidateEnvironmentAndCli(unittest.TestCase):
             self.assertTrue(payload["gpu"]["ok"])
             self.assertFalse(payload["workspace"]["ok"])
             self.assertIn("error", payload["workspace"])
+            self.assertFalse(payload["mlflow_smoke"]["ok"])
+            self.assertEqual(
+                payload["mlflow_smoke"]["error"],
+                "Workspace no Google Drive indisponível em modo estrito.",
+            )
+            self.assertFalse(payload["ultralytics_mlflow"]["ok"])
+            self.assertEqual(
+                payload["ultralytics_mlflow"]["error"],
+                "Workspace no Google Drive indisponível em modo estrito.",
+            )
+            self.assertFalse(local_dir.exists())
+            fake_mlflow.start_run.assert_not_called()
+
+            rendered_md = validate_colab_env.format_markdown_report(payload)
+            self.assertIn("Workspace no Google Drive indisponível em modo estrito.", rendered_md)
 
     def test_main_succeeds_with_allow_cpu_and_writes_json_and_markdown_reports(self) -> None:
         fake_mlflow = _make_fake_mlflow()
@@ -485,6 +500,57 @@ class TestValidateEnvironmentAndCli(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertFalse(report["mlflow_smoke"]["ok"])
         self.assertIn("mlflow", report["mlflow_smoke"]["error"])
+
+    def test_main_handles_missing_requirements_file_without_raising(self) -> None:
+        fake_mlflow = _make_fake_mlflow()
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_drive = Path(tmp) / "nao_montado"
+            local_dir = Path(tmp) / "mlruns_local"
+            missing_req = Path(tmp) / "nao_existe_requirements.txt"
+            json_out = Path(tmp) / "out" / "report.json"
+            report_out = Path(tmp) / "out" / "report.md"
+
+            stdout = io.StringIO()
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                patch.dict(sys.modules, {"ultralytics": None}),
+                patch.object(validate_colab_env.torch.cuda, "is_available", return_value=False),
+                patch.object(tracking, "_get_mlflow", return_value=fake_mlflow),
+                redirect_stdout(stdout),
+            ):
+                os.environ.pop("MLFLOW_TRACKING_URI", None)
+                exit_code = validate_colab_env.main(
+                    [
+                        "--allow-cpu",
+                        "--drive-mount",
+                        str(missing_drive),
+                        "--local-dir",
+                        str(local_dir),
+                        "--requirements",
+                        str(missing_req),
+                        "--json-out",
+                        str(json_out),
+                        "--report-out",
+                        str(report_out),
+                    ]
+                )
+
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(exit_code, 1)
+            self.assertFalse(payload["ok"])
+            self.assertFalse(payload["dependencies"]["ok"])
+            self.assertEqual(payload["dependencies"]["installed"], {})
+            self.assertEqual(payload["dependencies"]["missing"], [])
+            self.assertIn("error", payload["dependencies"])
+            self.assertIn(missing_req.name, payload["dependencies"]["error"])
+
+            saved_json = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(saved_json["dependencies"], payload["dependencies"])
+
+            saved_md = report_out.read_text(encoding="utf-8")
+            self.assertIn("REPROVADO", saved_md)
+            self.assertIn("- **Erro:**", saved_md)
+            self.assertIn(missing_req.name, saved_md)
 
 
 if __name__ == "__main__":
