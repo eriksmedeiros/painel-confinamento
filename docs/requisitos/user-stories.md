@@ -58,7 +58,7 @@
 **Para** saber rapidamente como ajustar o trato do lote e medir quantos erros do modelo mudariam a decisão prática.
 
 **Critérios de Aceite:**
-- [ ] Regra de mapeamento: `0` → `aumentar`; `0.5` → `manter`; `1`, `2`, `3`, `4` → `reduzir`.
+- [ ] Regra de mapeamento (alinhada à coluna `adjustment` do `annotations.csv` do FBSI): `0`, `0.5` → `aumentar`; `1` → `manter`; `2`, `3`, `4` → `reduzir`.
 - [ ] Testes unitários cobrem os 6 escores e rejeitam valores fora da escala.
 - [ ] Validação reporta % de erros de classificação que alteram a ação recomendada.
 
