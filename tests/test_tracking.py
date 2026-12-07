@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from train import tracking
 
 
@@ -49,8 +51,120 @@ class TestTrackingUriResolution(unittest.TestCase):
             self.assertEqual(uri, local_dir.resolve().as_uri())
 
 
+class TestDriveWorkspace(unittest.TestCase):
+    """Testa o provisionamento de diretórios do workspace no Google Drive."""
+
+    def test_ensure_drive_workspace_creates_expected_dirs_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_drive = Path(tmp) / "MyDrive"
+            fake_drive.mkdir()
+
+            paths_first = tracking.ensure_drive_workspace(
+                drive_mount=fake_drive,
+                project_dirname="painel-confinamento",
+            )
+            paths_second = tracking.ensure_drive_workspace(
+                drive_mount=fake_drive,
+                project_dirname="painel-confinamento",
+            )
+
+            expected_root = fake_drive / "painel-confinamento"
+            expected = {
+                "root": expected_root,
+                "dados": expected_root / "dados",
+                "checkpoints": expected_root / "checkpoints",
+                "mlruns": expected_root / "mlflow" / "mlruns",
+            }
+
+            self.assertEqual(set(paths_first.keys()), {"root", "dados", "checkpoints", "mlruns"})
+            self.assertEqual(paths_first, expected)
+            self.assertEqual(paths_second, expected)
+            for path in paths_first.values():
+                self.assertTrue(path.is_dir())
+
+    def test_ensure_drive_workspace_allows_missing_drive_when_not_required(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_root = Path(tmp) / "custom_drive"
+            paths = tracking.ensure_drive_workspace(
+                drive_mount=custom_root,
+                project_dirname="painel-confinamento",
+                require_drive=False,
+            )
+
+            for path in paths.values():
+                self.assertTrue(path.is_dir())
+
+    def test_ensure_drive_workspace_raises_when_drive_required_and_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_drive = Path(tmp) / "nao_montado"
+            with self.assertRaises(FileNotFoundError) as ctx:
+                tracking.ensure_drive_workspace(
+                    drive_mount=missing_drive,
+                    require_drive=True,
+                )
+
+            self.assertIn(str(missing_drive), str(ctx.exception))
+            self.assertFalse(missing_drive.exists())
+
+
 class TestMlflowConfiguration(unittest.TestCase):
     """Testa a configuração de MLflow, Ultralytics e o context manager de runs."""
+
+    def test_configure_mlflow_resolves_uri_creates_dir_and_sets_experiment(self) -> None:
+        fake_mlflow = MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_drive = Path(tmp) / "MyDrive"
+            fake_drive.mkdir()
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                patch.object(tracking, "_get_mlflow", return_value=fake_mlflow),
+            ):
+                os.environ.pop("MLFLOW_TRACKING_URI", None)
+                uri = tracking.configure_mlflow(
+                    experiment_name=tracking.EXPERIMENT_MODULO_A,
+                    drive_mount=fake_drive,
+                )
+
+            expected_dir = fake_drive / "painel-confinamento" / "mlflow" / "mlruns"
+            self.assertEqual(uri, expected_dir.resolve().as_uri())
+            self.assertTrue(expected_dir.is_dir())
+            fake_mlflow.set_tracking_uri.assert_called_once_with(uri)
+            fake_mlflow.set_experiment.assert_called_once_with(tracking.EXPERIMENT_MODULO_A)
+
+    def test_load_runs_dataframe_configures_mlflow_and_searches_runs(self) -> None:
+        fake_mlflow = MagicMock()
+        sentinel_df = MagicMock(name="runs_df")
+        fake_mlflow.search_runs.return_value = sentinel_df
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_drive = Path(tmp) / "MyDrive"
+            fake_drive.mkdir()
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                patch.object(tracking, "_get_mlflow", return_value=fake_mlflow),
+                patch.object(
+                    tracking,
+                    "configure_mlflow",
+                    wraps=tracking.configure_mlflow,
+                ) as mock_configure,
+            ):
+                os.environ.pop("MLFLOW_TRACKING_URI", None)
+                result = tracking.load_runs_dataframe(
+                    experiment_name=tracking.EXPERIMENT_MODULO_B,
+                    drive_mount=fake_drive,
+                )
+
+            self.assertIs(result, sentinel_df)
+            mock_configure.assert_called_once_with(
+                experiment_name=tracking.EXPERIMENT_MODULO_B,
+                tracking_uri=None,
+                drive_mount=fake_drive,
+                project_dirname=tracking.DEFAULT_PROJECT_DIRNAME,
+                local_dir=tracking.DEFAULT_LOCAL_MLRUNS,
+            )
+            fake_mlflow.search_runs.assert_called_once_with(
+                experiment_names=[tracking.EXPERIMENT_MODULO_B]
+            )
 
     def test_configure_ultralytics_sets_env_and_creates_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -69,6 +183,7 @@ class TestMlflowConfiguration(unittest.TestCase):
                     os.environ["MLFLOW_EXPERIMENT_NAME"],
                     tracking.EXPERIMENT_MODULO_B,
                 )
+                self.assertEqual(os.environ["MLFLOW_ALLOW_FILE_STORE"], "true")
                 expected_dir = fake_drive / "painel-confinamento" / "mlflow" / "mlruns"
                 self.assertTrue(expected_dir.is_dir())
 
@@ -124,6 +239,45 @@ class TestMlflowConfiguration(unittest.TestCase):
                 }
             )
             fake_mlflow.log_params.assert_called_once_with({"model": "resnet50", "lr": 1e-4})
+
+
+def test_real_mlflow_file_store_roundtrip(tmp_path: Path) -> None:
+    """Teste de integração real com MLflow em modo file:// (executado no CI e no Colab)."""
+    mlflow = pytest.importorskip("mlflow")
+
+    missing_drive = tmp_path / "drive_nao_montado"
+    local_mlruns = tmp_path / "mlruns_real"
+
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("MLFLOW_TRACKING_URI", None)
+        os.environ.pop("MLFLOW_ALLOW_FILE_STORE", None)
+
+        with tracking.start_experiment_run(
+            "ci-integration-smoke",
+            run_name="real-file-store-roundtrip",
+            seed=42,
+            split="val",
+            params={"source": "ci"},
+            drive_mount=missing_drive,
+            local_dir=local_mlruns,
+        ) as run:
+            mlflow.log_metrics({"smoke_ok": 1.0}, step=1)
+            run_id = run.info.run_id
+
+        df = tracking.load_runs_dataframe(
+            "ci-integration-smoke",
+            drive_mount=missing_drive,
+            local_dir=local_mlruns,
+        )
+        assert os.environ.get("MLFLOW_ALLOW_FILE_STORE") == "true"
+
+    assert local_mlruns.is_dir()
+    assert run_id in set(df["run_id"])
+    row = df.loc[df["run_id"] == run_id].iloc[0]
+    assert row["tags.seed"] == "42"
+    assert row["tags.split"] == "val"
+    assert row["tags.environment"] == "local"
+    assert float(row["metrics.smoke_ok"]) == 1.0
 
 
 if __name__ == "__main__":
