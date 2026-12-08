@@ -1430,3 +1430,313 @@ def test_render_track_consistency_samples_generates_jpegs_and_guards_test_split(
             output_dir,
             allowed_splits=("val", "test"),
         )
+
+
+# ---------------------------------------------------------------------------
+# Task 5 — train/train_yolo_cvb.py (4.1: Fine-tuning reprodutível YOLO no CVB)
+# ---------------------------------------------------------------------------
+
+
+def test_train_yolo_cvb_rejects_test_split_function_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from train.train_yolo_cvb import main as yolo_cli_main
+    from train.train_yolo_cvb import train_yolo_cvb
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    data_yaml = tmp_path / "data.yaml"
+    data_yaml.write_text(
+        "path: .\ntrain: images/train\nval: images/val\nnames:\n  0: cow\n", encoding="utf-8"
+    )
+    mlruns_dir = tmp_path / "mlruns"
+    checkpoints_dir = tmp_path / "checkpoints"
+
+    factory_called = False
+
+    def _forbid_factory(model_name: str) -> Any:
+        nonlocal factory_called
+        factory_called = True
+        raise AssertionError(f"model_factory não deveria ser chamado ({model_name})")
+
+    with pytest.raises(ValueError, match="test|RNF02|val"):
+        train_yolo_cvb(
+            data_yaml,
+            eval_split="test",
+            project_dir=tmp_path / "runs",
+            checkpoints_dir=checkpoints_dir,
+            local_mlruns_dir=mlruns_dir,
+            drive_mount=tmp_path / "no_drive",
+            model_factory=_forbid_factory,
+        )
+
+    assert not factory_called
+    assert not mlruns_dir.exists()
+
+    with pytest.raises(ValueError, match="val|RNF02"):
+        train_yolo_cvb(
+            data_yaml,
+            eval_split="train",
+            project_dir=tmp_path / "runs",
+            checkpoints_dir=checkpoints_dir,
+            local_mlruns_dir=mlruns_dir,
+            drive_mount=tmp_path / "no_drive",
+            model_factory=_forbid_factory,
+        )
+
+    assert not factory_called
+    assert not mlruns_dir.exists()
+
+    with pytest.raises(ValueError, match="test|RNF02|val"):
+        yolo_cli_main(
+            [
+                "--data-yaml",
+                str(data_yaml),
+                "--eval-split",
+                "test",
+                "--project-dir",
+                str(tmp_path / "runs"),
+                "--checkpoints-dir",
+                str(checkpoints_dir),
+                "--local-mlruns-dir",
+                str(mlruns_dir),
+            ]
+        )
+
+    assert not mlruns_dir.exists()
+
+
+def test_train_yolo_cvb_end_to_end_mlflow_checkpoints_and_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("mlflow")
+    from types import SimpleNamespace
+
+    from train.tracking import EXPERIMENT_MODULO_B, load_runs_dataframe
+    from train.train_yolo_cvb import (
+        DEFAULT_CHECKPOINTS_SUBDIR,
+        train_yolo_cvb,
+    )
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+
+    data_yaml = tmp_path / "cvb_yolo" / "data.yaml"
+    data_yaml.parent.mkdir(parents=True)
+    data_yaml.write_text(
+        "path: .\ntrain: images/train\nval: images/val\nnames:\n  0: cow\n",
+        encoding="utf-8",
+    )
+
+    project_dir = tmp_path / "local_runs"
+    checkpoints_dir = tmp_path / "checkpoints"
+    mlruns_dir = tmp_path / "mlflow" / "mlruns"
+    missing_drive = tmp_path / "drive_nao_montado"
+
+    fake_best_bytes = b"fake-yolo-best-weights-v1"
+    fake_last_bytes = b"fake-yolo-last-weights-v1"
+    expected_sha256 = hashlib.sha256(fake_best_bytes).hexdigest()
+    recorded_train_kwargs: dict[str, Any] = {}
+
+    class _FakeYOLO:
+        def __init__(self, model_name: str) -> None:
+            self.model_name = model_name
+
+        def train(self, **kwargs: Any) -> Any:
+            recorded_train_kwargs.update(kwargs)
+            run_dir = Path(kwargs["project"]) / str(kwargs["name"])
+            weights_dir = run_dir / "weights"
+            weights_dir.mkdir(parents=True, exist_ok=True)
+            (weights_dir / "best.pt").write_bytes(fake_best_bytes)
+            (weights_dir / "last.pt").write_bytes(fake_last_bytes)
+            return SimpleNamespace(
+                save_dir=run_dir,
+                results_dict={
+                    "metrics/mAP50(B)": 0.9125,
+                    "metrics/mAP50-95(B)": 0.684,
+                    "metrics/precision(B)": 0.895,
+                    "metrics/recall(B)": 0.871,
+                },
+                best_epoch=14,
+            )
+
+    summary = train_yolo_cvb(
+        data_yaml,
+        model="yolo11n.pt",
+        epochs=3,
+        imgsz=640,
+        batch=8,
+        patience=2,
+        rect=True,
+        seed=42,
+        workers=0,
+        eval_split="val",
+        project_dir=project_dir,
+        checkpoints_dir=checkpoints_dir,
+        local_mlruns_dir=mlruns_dir,
+        drive_mount=missing_drive,
+        save_last=True,
+        model_factory=_FakeYOLO,
+    )
+
+    # Verifica parâmetros repassados ao Ultralytics
+    assert recorded_train_kwargs["data"] == str(data_yaml)
+    assert recorded_train_kwargs["epochs"] == 3
+    assert recorded_train_kwargs["imgsz"] == 640
+    assert recorded_train_kwargs["batch"] == 8
+    assert recorded_train_kwargs["patience"] == 2
+    assert recorded_train_kwargs["rect"] is True
+    assert recorded_train_kwargs["seed"] == 42
+
+    # Verifica checkpoint copiado exclusivamente em checkpoints/modulo_b/
+    expected_best = checkpoints_dir / DEFAULT_CHECKPOINTS_SUBDIR / "yolo_cvb_yolo11n_seed42_best.pt"
+    expected_last = checkpoints_dir / DEFAULT_CHECKPOINTS_SUBDIR / "yolo_cvb_yolo11n_seed42_last.pt"
+    expected_summary_path = (
+        checkpoints_dir / DEFAULT_CHECKPOINTS_SUBDIR / "yolo_cvb_yolo11n_seed42_summary.json"
+    )
+    assert expected_best.is_file()
+    assert expected_best.read_bytes() == fake_best_bytes
+    assert expected_last.is_file()
+    assert expected_last.read_bytes() == fake_last_bytes
+    assert expected_summary_path.is_file()
+
+    # Verifica resumo estruturado JSON (retorno e arquivo)
+    required_keys = {
+        "model",
+        "seed",
+        "eval_split",
+        "imgsz",
+        "epochs",
+        "patience",
+        "batch",
+        "rect",
+        "data_yaml",
+        "best_checkpoint_path",
+        "best_checkpoint_sha256",
+        "val_mAP50",
+        "val_mAP50_95",
+        "val_precision",
+        "val_recall",
+        "best_epoch",
+        "elapsed_seconds",
+        "mlflow_tracking_uri",
+        "mlflow_experiment",
+        "mlflow_run_id",
+    }
+    assert required_keys.issubset(summary.keys())
+    saved_summary = json.loads(expected_summary_path.read_text(encoding="utf-8"))
+    assert saved_summary == summary
+    assert summary["model"] == "yolo11n.pt"
+    assert summary["seed"] == 42
+    assert summary["eval_split"] == "val"
+    assert summary["best_checkpoint_path"] == str(expected_best)
+    assert summary["best_checkpoint_sha256"] == expected_sha256
+    assert summary["val_mAP50"] == pytest.approx(0.9125)
+    assert summary["val_mAP50_95"] == pytest.approx(0.684)
+    assert summary["val_precision"] == pytest.approx(0.895)
+    assert summary["val_recall"] == pytest.approx(0.871)
+    assert summary["best_epoch"] == 14
+    assert summary["mlflow_experiment"] == EXPERIMENT_MODULO_B
+    assert summary["mlflow_run_id"]
+
+    # Verifica run registrada no MLflow file store real
+    runs_df = load_runs_dataframe(
+        EXPERIMENT_MODULO_B,
+        drive_mount=missing_drive,
+        local_dir=mlruns_dir,
+    )
+    assert summary["mlflow_run_id"] in set(runs_df["run_id"])
+    row = runs_df.loc[runs_df["run_id"] == summary["mlflow_run_id"]].iloc[0]
+    assert row["tags.split"] == "val"
+    assert row["tags.seed"] == "42"
+    assert row["tags.best_checkpoint_sha256"] == expected_sha256
+    assert float(row["metrics.val_mAP50"]) == pytest.approx(0.9125)
+    assert float(row["metrics.val_mAP50_95"]) == pytest.approx(0.684)
+    assert float(row["metrics.val_precision"]) == pytest.approx(0.895)
+    assert float(row["metrics.val_recall"]) == pytest.approx(0.871)
+
+    # ADR-0008: zero arquivos .pt em qualquer subdiretório de mlruns/
+    pt_files_in_mlruns = list(mlruns_dir.rglob("*.pt"))
+    assert pt_files_in_mlruns == []
+
+    # Também suporta extração de métricas via results.box (sem results_dict)
+    class _FakeYOLOBoxOnly:
+        def __init__(self, model_name: str) -> None:
+            self.model_name = model_name
+
+        def train(self, **kwargs: Any) -> Any:
+            run_dir = Path(kwargs["project"]) / str(kwargs["name"])
+            (run_dir / "weights").mkdir(parents=True, exist_ok=True)
+            (run_dir / "weights" / "best.pt").write_bytes(b"box-only-weights")
+            return SimpleNamespace(
+                box=SimpleNamespace(map50=0.81, map=0.55, mp=0.84, mr=0.79),
+            )
+
+    custom_summary_out = tmp_path / "custom_summary.json"
+    summary_box = train_yolo_cvb(
+        data_yaml,
+        model="yolo11s.pt",
+        epochs=2,
+        seed=7,
+        project_dir=project_dir,
+        checkpoints_dir=checkpoints_dir,
+        local_mlruns_dir=mlruns_dir,
+        drive_mount=missing_drive,
+        summary_out=custom_summary_out,
+        model_factory=_FakeYOLOBoxOnly,
+    )
+    assert summary_box["val_mAP50"] == pytest.approx(0.81)
+    assert summary_box["val_mAP50_95"] == pytest.approx(0.55)
+    assert summary_box["val_precision"] == pytest.approx(0.84)
+    assert summary_box["val_recall"] == pytest.approx(0.79)
+    assert custom_summary_out.is_file()
+    assert list(mlruns_dir.rglob("*.pt")) == []
+
+
+def test_train_yolo_cvb_rejects_missing_data_yaml_and_checkpoints_inside_mlruns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from train.train_yolo_cvb import train_yolo_cvb
+
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+
+    missing_yaml = tmp_path / "nao_existe" / "data.yaml"
+    mlruns_dir = tmp_path / "mlruns"
+
+    with pytest.raises(FileNotFoundError, match="data.yaml|nao_existe"):
+        train_yolo_cvb(
+            missing_yaml,
+            project_dir=tmp_path / "runs",
+            checkpoints_dir=tmp_path / "checkpoints",
+            local_mlruns_dir=mlruns_dir,
+            drive_mount=tmp_path / "no_drive",
+            model_factory=lambda _: None,
+        )
+
+    valid_yaml = tmp_path / "data.yaml"
+    valid_yaml.write_text(
+        "path: .\ntrain: images/train\nval: images/val\nnames:\n  0: cow\n", encoding="utf-8"
+    )
+
+    # checkpoints_dir dentro de mlruns/ -> ValueError (ADR-0008)
+    with pytest.raises(ValueError, match="mlruns|ADR-0008|checkpoints"):
+        train_yolo_cvb(
+            valid_yaml,
+            project_dir=tmp_path / "runs",
+            checkpoints_dir=mlruns_dir / "checkpoints",
+            local_mlruns_dir=mlruns_dir,
+            drive_mount=tmp_path / "no_drive",
+            model_factory=lambda _: None,
+        )
+
+    # checkpoints_dir igual a mlruns/ -> ValueError (ADR-0008)
+    with pytest.raises(ValueError, match="mlruns|ADR-0008|checkpoints"):
+        train_yolo_cvb(
+            valid_yaml,
+            project_dir=tmp_path / "runs",
+            checkpoints_dir=mlruns_dir,
+            local_mlruns_dir=mlruns_dir,
+            drive_mount=tmp_path / "no_drive",
+            model_factory=lambda _: None,
+        )
