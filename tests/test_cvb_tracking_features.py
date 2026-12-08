@@ -1740,3 +1740,441 @@ def test_train_yolo_cvb_rejects_missing_data_yaml_and_checkpoints_inside_mlruns(
             drive_mount=tmp_path / "no_drive",
             model_factory=lambda _: None,
         )
+
+
+# ---------------------------------------------------------------------------
+# Task 6 — train/extract_cvb_features.py (4.2 & 4.3: Extração e Validador)
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_extraction_dataset(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Cria derivado YOLO sintético (images/{train,val,test}), splits e gt_index."""
+    dataset_dir = tmp_path / "cvb_yolo_5fps"
+    splits_dir = tmp_path / "splits"
+    gt_index_path = tmp_path / "cvb_gt_5fps.parquet"
+
+    clips_by_split: dict[str, list[tuple[str, str]]] = {
+        "train": [("clip_train_1", "beh1"), ("clip_train_2", "beh2")],
+        "val": [("clip_val_1", "beh1")],
+        "test": [("clip_test_1", "beh2")],
+    }
+    _write_cvb_splits(splits_dir, clips_by_split)
+
+    gt_rows: list[dict[str, Any]] = []
+    ann_id = 1
+    for split_name, clip_entries in clips_by_split.items():
+        split_img_dir = dataset_dir / "images" / split_name
+        split_img_dir.mkdir(parents=True, exist_ok=True)
+        for clip_idx, (clip_id, _) in enumerate(clip_entries):
+            for frame_pos in range(3):
+                frame_idx = frame_pos * 6
+                frame_stem = f"img_{frame_idx + 1:05d}"
+                img = _make_rgb_image(
+                    width=160,
+                    height=120,
+                    color=(40 + 25 * frame_pos, 80 + 30 * clip_idx, 160),
+                )
+                img.save(split_img_dir / f"{clip_id}__{frame_stem}.jpg", format="JPEG")
+
+                gt_rows.append(
+                    {
+                        "clip_id": clip_id,
+                        "split": split_name,
+                        "frame_idx": np.int32(frame_idx),
+                        "frame_stem": frame_stem,
+                        "ann_id": np.int64(ann_id),
+                        "gt_track_id": np.int32(10 + clip_idx),
+                        "gt_animal_id": f"cow_{10 + clip_idx}",
+                        "behavior": "eating",
+                        "occluded": False,
+                        "x1_norm": np.float32(0.05),
+                        "y1_norm": np.float32(0.10),
+                        "x2_norm": np.float32(0.45),
+                        "y2_norm": np.float32(0.50),
+                    }
+                )
+                ann_id += 1
+                gt_rows.append(
+                    {
+                        "clip_id": clip_id,
+                        "split": split_name,
+                        "frame_idx": np.int32(frame_idx),
+                        "frame_stem": frame_stem,
+                        "ann_id": np.int64(ann_id),
+                        "gt_track_id": np.int32(20 + clip_idx),
+                        "gt_animal_id": f"cow_{20 + clip_idx}",
+                        "behavior": "standing",
+                        "occluded": False,
+                        "x1_norm": np.float32(0.55),
+                        "y1_norm": np.float32(0.40),
+                        "x2_norm": np.float32(0.95),
+                        "y2_norm": np.float32(0.90),
+                    }
+                )
+                ann_id += 1
+
+    gt_df = pd.DataFrame(gt_rows, columns=list(GT_INDEX_COLUMNS))
+    gt_df.to_parquet(gt_index_path, engine="pyarrow", index=False)
+    return dataset_dir, splits_dir, gt_index_path
+
+
+def test_extract_cvb_features_bytetrack_end_to_end_and_blind_test(tmp_path: Path) -> None:
+    from train.extract_cvb_features import (
+        EXPECTED_SPLITS,
+        MANIFEST_FILENAME,
+        SCHEMA_VERSION,
+        VAL_CONSISTENCY_FILENAME,
+        extract_cvb_features,
+        validate_extracted_features,
+    )
+
+    dataset_dir, splits_dir, gt_index_path = _make_synthetic_extraction_dataset(tmp_path)
+    output_dir = tmp_path / "features_bytetrack"
+    fake_weights = tmp_path / "yolo11n_best.pt"
+    fake_weights.write_bytes(b"fake-detector-weights-sha")
+
+    stub_yolo = _StubPersistentYoloModel()
+    extractor = CattleFeatureExtractor(
+        DEFAULT_FEATURE_BACKBONE,
+        pretrained=False,
+        device="cpu",
+        image_size=64,
+        batch_size=16,
+    )
+
+    manifest = extract_cvb_features(
+        dataset_dir=dataset_dir,
+        output_dir=output_dir,
+        gt_index_path=gt_index_path,
+        mode="bytetrack",
+        detector_weights=fake_weights,
+        detector_model=stub_yolo,
+        tracker_name="bytetrack.yaml",
+        conf=0.25,
+        iou_threshold=0.50,
+        imgsz=640,
+        feature_extractor=extractor,
+        splits_dir=splits_dir,
+        seed=42,
+        device="cpu",
+        render_samples=True,
+        max_sample_clips=4,
+        frames_per_clip=3,
+    )
+
+    # 7 artefatos obrigatórios existem
+    manifest_path = output_dir / MANIFEST_FILENAME
+    assert manifest_path.is_file()
+    for split_name in EXPECTED_SPLITS:
+        assert (output_dir / f"{split_name}_features.npy").is_file()
+        assert (output_dir / f"{split_name}_tracks.parquet").is_file()
+
+    # Reset obrigatório por clipe (2 train + 1 val + 1 test = 4 clipes)
+    assert stub_yolo.reset_calls == 4
+
+    # Manifesto conforme contrato
+    assert manifest["schema_version"] == SCHEMA_VERSION == "1.0"
+    assert manifest["extraction_mode"] == "bytetrack"
+    assert manifest["contingency_applied"] is False
+    assert manifest["detector_sha256"] == hashlib.sha256(b"fake-detector-weights-sha").hexdigest()
+    assert manifest["tracker_name"] == "bytetrack.yaml"
+    assert manifest["feature_dim"] == 512
+    assert manifest["feature_dtype"] == "float16"
+    assert manifest["split_overlap_clips"] == 0
+    assert manifest["val_consistency_file"] == VAL_CONSISTENCY_FILENAME
+
+    # Auditoria apenas em val (val_track_consistency.json + contact sheets de val)
+    val_consistency_path = output_dir / VAL_CONSISTENCY_FILENAME
+    assert val_consistency_path.is_file()
+    val_consistency = json.loads(val_consistency_path.read_text(encoding="utf-8"))
+    assert val_consistency["num_clips"] == 1
+    assert val_consistency["num_tracks"] == 2
+    assert val_consistency["gt_match_rate"] == pytest.approx(1.0)
+    assert val_consistency["track_purity"] == pytest.approx(1.0)
+    assert val_consistency["id_switches"] == 0
+
+    assert len(manifest["val_sample_files"]) == 1
+    assert "clip_val_1" in manifest["val_sample_files"][0]
+    assert all("clip_test_1" not in p for p in manifest["val_sample_files"])
+    assert list(output_dir.rglob("*clip_test_1*.jpg")) == []
+
+    # Bloco de test no manifesto contém apenas metadados estruturais (zero métricas de avaliação)
+    test_block = manifest["splits"]["test"]
+    assert set(test_block.keys()) == {
+        "clips",
+        "frames",
+        "rows",
+        "features_file",
+        "features_shape",
+        "features_sha256",
+        "tracks_file",
+        "tracks_sha256",
+    }
+    assert test_block["clips"] == 1
+    assert test_block["frames"] == 3
+    assert test_block["rows"] == 6
+    assert test_block["features_shape"] == [6, 512]
+
+    # Schema de 19 colunas e embeddings float16
+    for split_name, expected_rows in (("train", 12), ("val", 6), ("test", 6)):
+        feats = np.load(output_dir / f"{split_name}_features.npy", allow_pickle=False)
+        tracks = pd.read_parquet(output_dir / f"{split_name}_tracks.parquet")
+        assert feats.dtype == np.float16
+        assert feats.shape == (expected_rows, 512)
+        assert np.isfinite(feats).all()
+        assert tuple(tracks.columns) == TRACKS_PARQUET_COLUMNS
+        assert len(tracks) == expected_rows
+        assert tracks["feature_row_idx"].tolist() == list(range(expected_rows))
+        assert set(tracks["split"].unique()) == {split_name}
+        assert set(tracks["extraction_mode"].unique()) == {"bytetrack"}
+        assert np.allclose(tracks["cx"], (tracks["x1_norm"] + tracks["x2_norm"]) / 2.0, atol=1e-5)
+        assert np.allclose(tracks["w"], tracks["x2_norm"] - tracks["x1_norm"], atol=1e-5)
+
+    # Validador aprova
+    validation = validate_extracted_features(output_dir, splits_dir=splits_dir)
+    assert validation["ok"] is True
+    assert validation["split_overlap_clips"] == 0
+    assert validation["feature_dim"] == 512
+    assert validation["extraction_mode"] == "bytetrack"
+
+
+def test_extract_cvb_features_frame_fallback_mode_and_cli(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from train.extract_cvb_features import (
+        MANIFEST_FILENAME,
+        VAL_CONSISTENCY_FILENAME,
+        validate_extracted_features,
+    )
+    from train.extract_cvb_features import (
+        main as extract_cli_main,
+    )
+
+    dataset_dir, splits_dir, gt_index_path = _make_synthetic_extraction_dataset(tmp_path)
+    output_dir = tmp_path / "features_fallback"
+
+    exit_code = extract_cli_main(
+        [
+            "--dataset-dir",
+            str(dataset_dir),
+            "--output-dir",
+            str(output_dir),
+            "--gt-index",
+            str(gt_index_path),
+            "--mode",
+            "frame-fallback",
+            "--no-pretrained",
+            "--image-size",
+            "64",
+            "--batch-size",
+            "16",
+            "--splits-dir",
+            str(splits_dir),
+            "--seed",
+            "42",
+            "--device",
+            "cpu",
+            "--no-samples",
+        ]
+    )
+    assert exit_code == 0
+    stdout_payload = json.loads(capsys.readouterr().out)
+    manifest = json.loads((output_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    assert stdout_payload == manifest
+
+    assert manifest["extraction_mode"] == "frame_fallback"
+    assert manifest["contingency_applied"] is True
+    assert manifest["tracker_name"] is None
+    assert manifest["feature_dim"] == 512
+
+    val_consistency = json.loads(
+        (output_dir / VAL_CONSISTENCY_FILENAME).read_text(encoding="utf-8")
+    )
+    assert val_consistency["num_tracks"] == 0
+
+    for split_name, expected_frames in (("train", 6), ("val", 3), ("test", 3)):
+        feats = np.load(output_dir / f"{split_name}_features.npy", allow_pickle=False)
+        tracks = pd.read_parquet(output_dir / f"{split_name}_tracks.parquet")
+        assert feats.shape == (expected_frames, 512)
+        assert feats.dtype == np.float16
+        assert len(tracks) == expected_frames
+        assert (tracks["track_id"] == -1).all()
+        assert (tracks["extraction_mode"] == "frame_fallback").all()
+        assert np.allclose(tracks["x1_norm"], 0.0)
+        assert np.allclose(tracks["y1_norm"], 0.0)
+        assert np.allclose(tracks["x2_norm"], 1.0)
+        assert np.allclose(tracks["y2_norm"], 1.0)
+
+    validation = validate_extracted_features(output_dir, splits_dir=splits_dir)
+    assert validation["ok"] is True
+    assert validation["extraction_mode"] == "frame_fallback"
+
+    # --validate-only via CLI
+    validate_exit = extract_cli_main(
+        [
+            "--output-dir",
+            str(output_dir),
+            "--splits-dir",
+            str(splits_dir),
+            "--validate-only",
+        ]
+    )
+    assert validate_exit == 0
+    val_out = json.loads(capsys.readouterr().out)
+    assert val_out["ok"] is True
+
+
+def test_extract_cvb_features_native_mode_preserves_gt_track_id(tmp_path: Path) -> None:
+    from train.extract_cvb_features import extract_cvb_features, validate_extracted_features
+
+    dataset_dir, splits_dir, gt_index_path = _make_synthetic_extraction_dataset(tmp_path)
+    output_dir = tmp_path / "features_native"
+
+    extractor = CattleFeatureExtractor(
+        DEFAULT_FEATURE_BACKBONE,
+        pretrained=False,
+        device="cpu",
+        image_size=64,
+        batch_size=16,
+    )
+
+    manifest = extract_cvb_features(
+        dataset_dir=dataset_dir,
+        output_dir=output_dir,
+        gt_index_path=gt_index_path,
+        mode="native",
+        feature_extractor=extractor,
+        splits_dir=splits_dir,
+        seed=42,
+        device="cpu",
+        render_samples=False,
+    )
+
+    assert manifest["extraction_mode"] == "native"
+    assert manifest["contingency_applied"] is False
+    assert manifest["tracker_name"] is None
+
+    for split_name in ("train", "val", "test"):
+        tracks = pd.read_parquet(output_dir / f"{split_name}_tracks.parquet")
+        assert (tracks["track_id"] == tracks["gt_track_id"]).all()
+        assert (tracks["extraction_mode"] == "native").all()
+        assert np.allclose(tracks["match_iou"], 1.0)
+        assert np.allclose(tracks["conf"], 1.0)
+
+    validation = validate_extracted_features(output_dir, splits_dir=splits_dir)
+    assert validation["ok"] is True
+    assert validation["extraction_mode"] == "native"
+
+
+def test_validate_extracted_features_rejects_all_contract_violations(tmp_path: Path) -> None:
+    import shutil
+
+    from train.extract_cvb_features import (
+        MANIFEST_FILENAME,
+        extract_cvb_features,
+        validate_extracted_features,
+    )
+
+    dataset_dir, splits_dir, gt_index_path = _make_synthetic_extraction_dataset(tmp_path)
+    base_dir = tmp_path / "valid_base"
+    extractor = CattleFeatureExtractor(
+        DEFAULT_FEATURE_BACKBONE,
+        pretrained=False,
+        device="cpu",
+        image_size=64,
+        batch_size=16,
+    )
+    extract_cvb_features(
+        dataset_dir=dataset_dir,
+        output_dir=base_dir,
+        gt_index_path=gt_index_path,
+        mode="native",
+        feature_extractor=extractor,
+        splits_dir=splits_dir,
+        seed=42,
+        device="cpu",
+        render_samples=False,
+    )
+
+    def _clone(name: str) -> Path:
+        dst = tmp_path / name
+        shutil.copytree(base_dir, dst)
+        return dst
+
+    def _rehash_manifest(target_dir: Path) -> None:
+        m_path = target_dir / MANIFEST_FILENAME
+        payload = json.loads(m_path.read_text(encoding="utf-8"))
+        for split_name in ("train", "val", "test"):
+            f_path = target_dir / f"{split_name}_features.npy"
+            t_path = target_dir / f"{split_name}_tracks.parquet"
+            feats = np.load(f_path, allow_pickle=False)
+            tracks = pd.read_parquet(t_path)
+            payload["splits"][split_name]["features_sha256"] = hashlib.sha256(
+                f_path.read_bytes()
+            ).hexdigest()
+            payload["splits"][split_name]["tracks_sha256"] = hashlib.sha256(
+                t_path.read_bytes()
+            ).hexdigest()
+            payload["splits"][split_name]["features_shape"] = list(feats.shape)
+            payload["splits"][split_name]["rows"] = int(len(tracks))
+        m_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    # 1. Arquivo ausente -> FileNotFoundError
+    missing_dir = _clone("case_missing")
+    (missing_dir / "test_features.npy").unlink()
+    with pytest.raises(FileNotFoundError, match="test_features.npy"):
+        validate_extracted_features(missing_dir, splits_dir=splits_dir)
+
+    # 2. SHA-256 corrompido no manifesto -> ValueError
+    bad_sha_dir = _clone("case_bad_sha")
+    m_path = bad_sha_dir / MANIFEST_FILENAME
+    bad_manifest = json.loads(m_path.read_text(encoding="utf-8"))
+    bad_manifest["splits"]["val"]["features_sha256"] = "0" * 64
+    m_path.write_text(json.dumps(bad_manifest, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256|sha256"):
+        validate_extracted_features(bad_sha_dir, splits_dir=splits_dir)
+
+    # 3. Divergência features.shape[0] != len(tracks) -> ValueError
+    mismatch_dir = _clone("case_row_mismatch")
+    val_feats = np.load(mismatch_dir / "val_features.npy", allow_pickle=False)
+    np.save(mismatch_dir / "val_features.npy", val_feats[:-1])
+    _rehash_manifest(mismatch_dir)
+    with pytest.raises(ValueError, match="shape|linhas|tracks"):
+        validate_extracted_features(mismatch_dir, splits_dir=splits_dir)
+
+    # 4. feature_row_idx fora de 0..N-1 -> ValueError
+    bad_idx_dir = _clone("case_bad_row_idx")
+    val_tracks = pd.read_parquet(bad_idx_dir / "val_tracks.parquet")
+    val_tracks["feature_row_idx"] = val_tracks["feature_row_idx"] + 1
+    val_tracks.to_parquet(bad_idx_dir / "val_tracks.parquet", engine="pyarrow", index=False)
+    _rehash_manifest(bad_idx_dir)
+    with pytest.raises(ValueError, match="feature_row_idx"):
+        validate_extracted_features(bad_idx_dir, splits_dir=splits_dir)
+
+    # 5. Embedding contendo NaN -> ValueError
+    nan_dir = _clone("case_nan")
+    train_feats = np.load(nan_dir / "train_features.npy", allow_pickle=False).copy()
+    train_feats[0, 0] = np.float16("nan")
+    np.save(nan_dir / "train_features.npy", train_feats)
+    _rehash_manifest(nan_dir)
+    with pytest.raises(ValueError, match="NaN|Inf|finit"):
+        validate_extracted_features(nan_dir, splits_dir=splits_dir)
+
+    # 6. Caixa fora de [0, 1] -> ValueError
+    box_dir = _clone("case_bad_box")
+    test_tracks = pd.read_parquet(box_dir / "test_tracks.parquet")
+    test_tracks.loc[0, "x2_norm"] = np.float32(1.25)
+    test_tracks.to_parquet(box_dir / "test_tracks.parquet", engine="pyarrow", index=False)
+    _rehash_manifest(box_dir)
+    with pytest.raises(ValueError, match="caixa|x2_norm|\\[0"):
+        validate_extracted_features(box_dir, splits_dir=splits_dir)
+
+    # 7. Vazamento de clip_id entre train e test -> ValueError
+    leak_dir = _clone("case_leak")
+    leaked_test = pd.read_parquet(leak_dir / "test_tracks.parquet")
+    leaked_test.loc[0, "clip_id"] = "clip_train_1"
+    leaked_test.to_parquet(leak_dir / "test_tracks.parquet", engine="pyarrow", index=False)
+    _rehash_manifest(leak_dir)
+    with pytest.raises(ValueError, match="vazamento|interse|clip_id"):
+        validate_extracted_features(leak_dir)
