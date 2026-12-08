@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+from pathlib import Path
 from types import MappingProxyType
+from unittest.mock import patch
 
+import pandas as pd
 import pytest
 
 from models.bunk_action import (
@@ -21,6 +25,16 @@ from models.bunk_action import (
     fbsi_adjustment_to_action,
     score_to_action,
 )
+from train.evaluate_bunk_action import (
+    SCALAR_MLFLOW_METRICS,
+    evaluate_action_impact,
+    load_validation_predictions,
+    parse_predictions_arg,
+)
+from train.evaluate_bunk_action import (
+    main as evaluate_bunk_action_main,
+)
+from train.tracking import EXPERIMENT_MODULO_A, load_runs_dataframe
 
 
 def test_canonical_constants_and_enum() -> None:
@@ -417,3 +431,424 @@ def test_pure_python_no_ml_imports_in_subprocess() -> None:
         check=False,
     )
     assert result.returncode == 0, f"stderr: {result.stderr}\nstdout: {result.stdout}"
+
+
+# ---------------------------------------------------------------------------
+# Testes de train/evaluate_bunk_action.py (avaliação sobre predições congeladas)
+# ---------------------------------------------------------------------------
+
+
+def _build_synthetic_validation_fixture(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Cria fbsi_val.csv e CSVs congelados ADR-0007 para multiclass e ordinal."""
+    splits_dir = tmp_path / "splits"
+    splits_dir.mkdir(parents=True, exist_ok=True)
+
+    val_rows = [
+        {
+            "name_id": "img_001",
+            "image_path": "dataset/0/img_001.jpg",
+            "score": 0.0,
+            "farm": 1,
+            "adjustment": "increase",
+            "split": "val",
+        },
+        {
+            "name_id": "img_002",
+            "image_path": "dataset/1/img_002.jpg",
+            "score": 1.0,
+            "farm": 1,
+            "adjustment": "maintenance",
+            "split": "val",
+        },
+        {
+            "name_id": "img_003",
+            "image_path": "dataset/2/img_003.jpg",
+            "score": 2.0,
+            "farm": 2,
+            "adjustment": "decrease",
+            "split": "val",
+        },
+        {
+            "name_id": "img_004",
+            "image_path": "dataset/3/img_004.jpg",
+            "score": 3.0,
+            "farm": 2,
+            "adjustment": "decrease",
+            "split": "val",
+        },
+        {
+            "name_id": "img_005",
+            "image_path": "dataset/4/img_005.jpg",
+            "score": 4.0,
+            "farm": 3,
+            "adjustment": "decrease",
+            "split": "val",
+        },
+    ]
+    pd.DataFrame(val_rows).to_csv(splits_dir / "fbsi_val.csv", index=False)
+
+    # multiclass (ordem propositalmente diferente de fbsi_val.csv):
+    # - img_001: 0.0 -> 0.5 (erro inofensivo, mesma ação aumentar)
+    # - img_002: 1.0 -> 2.0 (erro de ação manter->reduzir)
+    # - img_003: 2.0 -> 2.0 (acerto)
+    # - img_004: 3.0 -> 4.0 (erro inofensivo, mesma ação reduzir)
+    # - img_005: 4.0 -> 4.0 (acerto)
+    # Totais: 5 amostras, 3 score_errors, 1 action_error, 2 harmless, 0 opposite
+    mc_rows = [
+        {"name_id": "img_005", "farm": 3, "true_score": 4.0, "pred_score": 4.0, "confidence": 0.95},
+        {"name_id": "img_001", "farm": 1, "true_score": 0.0, "pred_score": 0.5, "confidence": 0.80},
+        {"name_id": "img_004", "farm": 2, "true_score": 3.0, "pred_score": 4.0, "confidence": 0.70},
+        {"name_id": "img_002", "farm": 1, "true_score": 1.0, "pred_score": 2.0, "confidence": 0.65},
+        {"name_id": "img_003", "farm": 2, "true_score": 2.0, "pred_score": 2.0, "confidence": 0.90},
+    ]
+    mc_path = tmp_path / "val_predictions_multiclass.csv"
+    pd.DataFrame(mc_rows).to_csv(mc_path, index=False)
+
+    # ordinal:
+    # - img_001: 0.0 -> 0.5 (erro inofensivo)
+    # - img_002: 1.0 -> 2.0 (erro de ação manter->reduzir)
+    # - img_003: 2.0 -> 0.5 (erro grave de direção oposta reduzir->aumentar)
+    # - img_004: 3.0 -> 4.0 (erro inofensivo)
+    # - img_005: 4.0 -> 4.0 (acerto)
+    # Totais: 5 amostras, 4 score_errors, 2 action_errors, 2 harmless, 1 opposite
+    ord_rows = [
+        {"name_id": "img_001", "farm": 1, "true_score": 0.0, "pred_score": 0.5, "confidence": 0.72},
+        {"name_id": "img_002", "farm": 1, "true_score": 1.0, "pred_score": 2.0, "confidence": 0.60},
+        {"name_id": "img_003", "farm": 2, "true_score": 2.0, "pred_score": 0.5, "confidence": 0.55},
+        {"name_id": "img_004", "farm": 2, "true_score": 3.0, "pred_score": 4.0, "confidence": 0.68},
+        {"name_id": "img_005", "farm": 3, "true_score": 4.0, "pred_score": 4.0, "confidence": 0.91},
+    ]
+    ord_path = tmp_path / "val_predictions_ordinal.csv"
+    pd.DataFrame(ord_rows).to_csv(ord_path, index=False)
+
+    return splits_dir, mc_path, ord_path
+
+
+@pytest.mark.parametrize("invalid_split", ["test", "train", "VAL", "", "holdout"])
+def test_evaluate_action_impact_blocks_non_val_splits_before_io(
+    tmp_path: Path, invalid_split: str
+) -> None:
+    """RNF02: bloqueia split != 'val' (incluindo 'test') ANTES de ler arquivos ou iniciar MLflow."""
+    missing_csv = tmp_path / "nao_existe.csv"
+    out_dir = tmp_path / "out"
+    mlruns_dir = tmp_path / "mlruns"
+
+    with pytest.raises(ValueError, match="val"):
+        evaluate_action_impact(
+            {"multiclass": missing_csv},
+            output_dir=out_dir,
+            split=invalid_split,
+            splits_dir=tmp_path / "splits_inexistente",
+            verify_split=True,
+            log_mlflow=True,
+            tracking_uri=mlruns_dir.as_uri(),
+        )
+
+    assert not out_dir.exists()
+    assert not mlruns_dir.exists()
+
+
+@pytest.mark.parametrize("invalid_split", ["test", "train", "all"])
+def test_load_validation_predictions_blocks_non_val_split_before_io(
+    tmp_path: Path, invalid_split: str
+) -> None:
+    """load_validation_predictions bloqueia split != 'val' antes de tentar abrir o CSV."""
+    with pytest.raises(ValueError, match="val"):
+        load_validation_predictions(
+            tmp_path / "nao_existe.csv",
+            split=invalid_split,
+            verify_split=True,
+            splits_dir=tmp_path / "splits_inexistente",
+        )
+
+
+def test_load_validation_predictions_valid_and_crosschecked(tmp_path: Path) -> None:
+    """Carrega CSV ADR-0007 válido e cruza com fbsi_val.csv independentemente da ordem."""
+    splits_dir, mc_path, _ = _build_synthetic_validation_fixture(tmp_path)
+
+    df = load_validation_predictions(mc_path, split="val", verify_split=True, splits_dir=splits_dir)
+
+    assert len(df) == 5
+    assert set(df["name_id"]) == {"img_001", "img_002", "img_003", "img_004", "img_005"}
+    assert list(df.columns[:4]) == ["name_id", "farm", "true_score", "pred_score"]
+
+
+def test_load_validation_predictions_rejects_malformed_csvs(tmp_path: Path) -> None:
+    """Rejeita CSV vazio, colunas ausentes, NaN, escore SDSU inválido e name_id duplicado."""
+    # 1) Coluna obrigatória ausente
+    missing_col = tmp_path / "missing_col.csv"
+    pd.DataFrame([{"name_id": "img_001", "farm": 1, "true_score": 0.0}]).to_csv(
+        missing_col, index=False
+    )
+    with pytest.raises(ValueError, match="pred_score"):
+        load_validation_predictions(missing_col, verify_split=False)
+
+    # 2) CSV vazio (somente cabeçalho)
+    empty_rows = tmp_path / "empty_rows.csv"
+    empty_rows.write_text("name_id,farm,true_score,pred_score\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="vazio"):
+        load_validation_predictions(empty_rows, verify_split=False)
+
+    # 3) CSV completamente vazio (0 bytes)
+    zero_bytes = tmp_path / "zero_bytes.csv"
+    zero_bytes.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="vazio"):
+        load_validation_predictions(zero_bytes, verify_split=False)
+
+    # 4) Valor NaN/nulo em coluna obrigatória
+    with_nan = tmp_path / "with_nan.csv"
+    with_nan.write_text(
+        "name_id,farm,true_score,pred_score\nimg_001,1,0.0,\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="nulo|NaN|ausente"):
+        load_validation_predictions(with_nan, verify_split=False)
+
+    # 5) Escore SDSU inválido em pred_score
+    bad_score = tmp_path / "bad_score.csv"
+    pd.DataFrame([{"name_id": "img_001", "farm": 1, "true_score": 0.0, "pred_score": 1.5}]).to_csv(
+        bad_score, index=False
+    )
+    with pytest.raises(ValueError, match="SDSU|inválido"):
+        load_validation_predictions(bad_score, verify_split=False)
+
+    # 6) Escore não numérico em true_score
+    non_numeric = tmp_path / "non_numeric.csv"
+    non_numeric.write_text(
+        "name_id,farm,true_score,pred_score\nimg_001,1,alto,1.0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="SDSU|numéric|inválido"):
+        load_validation_predictions(non_numeric, verify_split=False)
+
+    # 7) name_id duplicado
+    dup_id = tmp_path / "dup_id.csv"
+    pd.DataFrame(
+        [
+            {"name_id": "img_001", "farm": 1, "true_score": 0.0, "pred_score": 0.0},
+            {"name_id": "img_001", "farm": 1, "true_score": 0.0, "pred_score": 0.5},
+        ]
+    ).to_csv(dup_id, index=False)
+    with pytest.raises(ValueError, match="duplicad"):
+        load_validation_predictions(dup_id, verify_split=False)
+
+
+def test_load_validation_predictions_rejects_misaligned_with_fbsi_val(tmp_path: Path) -> None:
+    """Rejeita desalinhamento de name_id, farm ou true_score contra fbsi_val.csv."""
+    splits_dir, mc_path, _ = _build_synthetic_validation_fixture(tmp_path)
+    base_df = pd.read_csv(mc_path)
+
+    # 1) name_id diferente (ex.: amostra do teste ou faltante)
+    wrong_id_df = base_df.copy()
+    wrong_id_df.loc[0, "name_id"] = "img_999"
+    wrong_id_path = tmp_path / "wrong_id.csv"
+    wrong_id_df.to_csv(wrong_id_path, index=False)
+    with pytest.raises(ValueError, match="name_id"):
+        load_validation_predictions(wrong_id_path, verify_split=True, splits_dir=splits_dir)
+
+    # 2) farm divergente para um name_id
+    wrong_farm_df = base_df.copy()
+    wrong_farm_df.loc[wrong_farm_df["name_id"] == "img_001", "farm"] = 99
+    wrong_farm_path = tmp_path / "wrong_farm.csv"
+    wrong_farm_df.to_csv(wrong_farm_path, index=False)
+    with pytest.raises(ValueError, match="farm"):
+        load_validation_predictions(wrong_farm_path, verify_split=True, splits_dir=splits_dir)
+
+    # 3) true_score divergente do score oficial de fbsi_val.csv
+    wrong_score_df = base_df.copy()
+    wrong_score_df.loc[wrong_score_df["name_id"] == "img_002", "true_score"] = 0.5
+    wrong_score_path = tmp_path / "wrong_score.csv"
+    wrong_score_df.to_csv(wrong_score_path, index=False)
+    with pytest.raises(ValueError, match="true_score"):
+        load_validation_predictions(wrong_score_path, verify_split=True, splits_dir=splits_dir)
+
+
+def test_evaluate_action_impact_exports_json_and_markdown(tmp_path: Path) -> None:
+    """Consolida multiclass vs. ordinal e exporta JSON e Markdown PT-BR completos."""
+    splits_dir, mc_path, ord_path = _build_synthetic_validation_fixture(tmp_path)
+    out_dir = tmp_path / "report_out"
+
+    report = evaluate_action_impact(
+        {"multiclass": mc_path, "ordinal": ord_path},
+        output_dir=out_dir,
+        split="val",
+        splits_dir=splits_dir,
+        verify_split=True,
+        log_mlflow=False,
+        seed=42,
+    )
+
+    json_path = out_dir / "action_impact_validation.json"
+    md_path = out_dir / "action_impact_validation.md"
+    assert json_path.is_file()
+    assert md_path.is_file()
+
+    saved_json = json.loads(json_path.read_text(encoding="utf-8"))
+    assert saved_json["split"] == "val"
+    assert saved_json["seed"] == 42
+    assert set(saved_json["approaches"].keys()) == {"multiclass", "ordinal"}
+
+    mc_metrics = saved_json["approaches"]["multiclass"]["metrics"]
+    assert mc_metrics["total_samples"] == 5
+    assert mc_metrics["score_errors"] == 3
+    assert mc_metrics["action_errors"] == 1
+    assert mc_metrics["harmless_score_errors"] == 2
+    assert mc_metrics["opposite_direction_errors"] == 0
+    assert mc_metrics["action_change_rate_among_errors"] == pytest.approx(1 / 3)
+    assert mc_metrics["action_error_rate"] == pytest.approx(0.2)
+    assert mc_metrics["action_accuracy"] == pytest.approx(0.8)
+
+    ord_metrics = saved_json["approaches"]["ordinal"]["metrics"]
+    assert ord_metrics["total_samples"] == 5
+    assert ord_metrics["score_errors"] == 4
+    assert ord_metrics["action_errors"] == 2
+    assert ord_metrics["harmless_score_errors"] == 2
+    assert ord_metrics["opposite_direction_errors"] == 1
+    assert ord_metrics["action_change_rate_among_errors"] == pytest.approx(0.5)
+    assert ord_metrics["action_error_rate"] == pytest.approx(0.4)
+    assert ord_metrics["action_accuracy"] == pytest.approx(0.6)
+
+    assert saved_json["comparison"] is not None
+    assert saved_json["comparison"]["best_by_action_error_rate"] == "multiclass"
+    assert saved_json["comparison"]["best_by_action_change_rate_among_errors"] == "multiclass"
+    assert saved_json["comparison"]["best_by_opposite_direction_errors"] == "multiclass"
+    assert report["split"] == "val"
+
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "multiclass" in md_text
+    assert "ordinal" in md_text
+    assert "1 / 3" in md_text
+    assert "2 / 4" in md_text
+    assert "1 / 5" in md_text
+    assert "2 / 5" in md_text
+    assert "aumentar" in md_text
+    assert "manter" in md_text
+    assert "reduzir" in md_text
+    assert "ADR-0001" in md_text
+    assert "RNF06" in md_text
+    assert "fbsi_test.csv" in md_text
+    assert "RNF02" in md_text
+
+
+def test_evaluate_action_impact_logs_to_mlflow_file_store(tmp_path: Path) -> None:
+    """Registra métricas escalares no MLflow sob modulo-a-cocho com split='val'."""
+    pytest.importorskip("mlflow")
+    splits_dir, mc_path, ord_path = _build_synthetic_validation_fixture(tmp_path)
+    out_dir = tmp_path / "mlflow_out"
+    mlruns_dir = tmp_path / "mlruns_local"
+    tracking_uri = mlruns_dir.resolve().as_uri()
+
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("MLFLOW_TRACKING_URI", None)
+        report = evaluate_action_impact(
+            {"multiclass": mc_path, "ordinal": ord_path},
+            output_dir=out_dir,
+            split="val",
+            splits_dir=splits_dir,
+            verify_split=True,
+            log_mlflow=True,
+            tracking_uri=tracking_uri,
+            seed=42,
+        )
+
+        runs_df = load_runs_dataframe(EXPERIMENT_MODULO_A, tracking_uri=tracking_uri)
+
+    mc_run_id = report["approaches"]["multiclass"]["mlflow_run_id"]
+    ord_run_id = report["approaches"]["ordinal"]["mlflow_run_id"]
+    assert isinstance(mc_run_id, str) and mc_run_id
+    assert isinstance(ord_run_id, str) and ord_run_id
+    assert mc_run_id != ord_run_id
+
+    saved_json = json.loads((out_dir / "action_impact_validation.json").read_text(encoding="utf-8"))
+    assert saved_json["approaches"]["multiclass"]["mlflow_run_id"] == mc_run_id
+    assert saved_json["approaches"]["ordinal"]["mlflow_run_id"] == ord_run_id
+
+    assert set(runs_df["run_id"]) >= {mc_run_id, ord_run_id}
+    mc_row = runs_df.loc[runs_df["run_id"] == mc_run_id].iloc[0]
+    assert mc_row["tags.split"] == "val"
+    assert mc_row["tags.seed"] == "42"
+    assert mc_row["params.approach"] == "multiclass"
+    assert mc_row["params.verify_split"] == "True"
+    for metric_name in SCALAR_MLFLOW_METRICS:
+        assert f"metrics.{metric_name}" in runs_df.columns
+    assert float(mc_row["metrics.action_errors"]) == 1.0
+    assert float(mc_row["metrics.action_error_rate"]) == pytest.approx(0.2)
+    assert float(mc_row["metrics.action_accuracy"]) == pytest.approx(0.8)
+
+    # Garante que nenhum artefato .pt/.pth foi salvo no file store do MLflow
+    weight_files = list(mlruns_dir.rglob("*.pt")) + list(mlruns_dir.rglob("*.pth"))
+    assert weight_files == []
+
+
+def test_parse_predictions_arg_valid_and_invalid() -> None:
+    """Valida parsing de pares <mode>=<path.csv> e rejeita formatos inválidos ou duplicados."""
+    parsed = parse_predictions_arg(["multiclass=a/mc.csv", "ordinal=b/ord.csv"])
+    assert parsed == {"multiclass": Path("a/mc.csv"), "ordinal": Path("b/ord.csv")}
+
+    for bad_args in (
+        [],
+        ["sem_igual.csv"],
+        ["=caminho.csv"],
+        ["multiclass="],
+        ["  =caminho.csv"],
+        ["multiclass=a.csv", "multiclass=b.csv"],
+    ):
+        with pytest.raises(ValueError):
+            parse_predictions_arg(bad_args)
+
+
+def test_cli_main_end_to_end_and_blocks_test_split(tmp_path: Path) -> None:
+    """Testa CLI main([...]) em fluxo feliz, --no-verify-split e bloqueio de --split test."""
+    splits_dir, mc_path, ord_path = _build_synthetic_validation_fixture(tmp_path)
+    out_dir = tmp_path / "cli_out"
+
+    rc = evaluate_bunk_action_main(
+        [
+            "--predictions",
+            f"multiclass={mc_path}",
+            f"ordinal={ord_path}",
+            "--splits-dir",
+            str(splits_dir),
+            "--output-dir",
+            str(out_dir),
+            "--split",
+            "val",
+            "--seed",
+            "7",
+        ]
+    )
+    assert rc == 0
+    saved = json.loads((out_dir / "action_impact_validation.json").read_text(encoding="utf-8"))
+    assert saved["seed"] == 7
+    assert (out_dir / "action_impact_validation.md").is_file()
+
+    # --no-verify-split funciona sem fbsi_val.csv presente
+    out_no_verify = tmp_path / "cli_no_verify"
+    rc_no_verify = evaluate_bunk_action_main(
+        [
+            "--predictions",
+            f"multiclass={mc_path}",
+            "--splits-dir",
+            str(tmp_path / "dir_vazio"),
+            "--no-verify-split",
+            "--output-dir",
+            str(out_no_verify),
+        ]
+    )
+    assert rc_no_verify == 0
+    assert (out_no_verify / "action_impact_validation.json").is_file()
+
+    # --split test deve falhar com ValueError antes de criar saída
+    out_blocked = tmp_path / "cli_blocked"
+    with pytest.raises(ValueError, match="val"):
+        evaluate_bunk_action_main(
+            [
+                "--predictions",
+                f"multiclass={tmp_path / 'nao_existe.csv'}",
+                "--split",
+                "test",
+                "--output-dir",
+                str(out_blocked),
+            ]
+        )
+    assert not out_blocked.exists()
