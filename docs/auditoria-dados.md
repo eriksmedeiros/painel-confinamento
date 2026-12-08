@@ -67,7 +67,7 @@ Relatório determinístico gerado em modo somente leitura a partir de estatísti
 | `3.0` | 270 | 0 | 0 | 270 |
 | `4.0` | 507 | 0 | 0 | 507 |
 
-> **Nota — Divergência com US04 (`RF02`):** No `annotations.csv` original do FBSI observa-se `0.5` -> `increase` e `1.0` -> `maintenance` (além de `0.0` -> `increase` e `2.0..4.0` -> `decrease`), enquanto a regra atual da US04 (`RF02`) prevê `0.0` -> `aumentar`, `0.5` -> `manter` e `1.0..4.0` -> `reduzir`. Essa divergência permanece registrada para decisão consciente no E02.
+> **Nota — Divergência com US04 (`RF02`) [Resolvida]:** No `annotations.csv` original do FBSI observa-se `0.0` e `0.5` -> `increase`, `1.0` -> `maintenance` e `2.0..4.0` -> `decrease`, enquanto o planejamento inicial da US04 (`RF02`) previa `0.0` -> `aumentar`, `0.5` -> `manter` e `1.0..4.0` -> `reduzir`. **Decisão adotada:** seguir o mapeamento oficial do FBSI (`0`, `0.5` → `aumentar`; `1` → `manter`; `2`, `3`, `4` → `reduzir`), já atualizado em [docs/requisitos/user-stories.md](requisitos/user-stories.md).
 
 > **Nota — Limitação Metodológica (`ADR-0001` / `RNF06`):** Devido à ausência de metadado temporal e ao forte desbalanceamento entre fazendas, os splits 70/15/15 são estratificados por escore SDSU sem agrupamento por `farm`. Imagens de uma mesma fazenda podem ocorrer em `train`, `val` e `test`, exigindo análise de erro por fazenda no E02 e declaração explícita no painel e no relatório acadêmico.
 
