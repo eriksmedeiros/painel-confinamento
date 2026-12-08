@@ -125,6 +125,7 @@ def test_score_to_action_valid_scores(
         float("nan"),
         float("inf"),
         float("-inf"),
+        10**400,
         True,
         False,
         None,
@@ -426,6 +427,7 @@ def test_pure_python_no_ml_imports_in_subprocess() -> None:
     )
     result = subprocess.run(
         [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
         capture_output=True,
         text=True,
         check=False,
@@ -778,6 +780,53 @@ def test_evaluate_action_impact_logs_to_mlflow_file_store(tmp_path: Path) -> Non
     # Garante que nenhum artefato .pt/.pth foi salvo no file store do MLflow
     weight_files = list(mlruns_dir.rglob("*.pt")) + list(mlruns_dir.rglob("*.pth"))
     assert weight_files == []
+
+
+@pytest.mark.parametrize(
+    ("second_case", "expected_exc"),
+    [
+        ("invalid_csv", ValueError),
+        ("missing_csv", FileNotFoundError),
+    ],
+)
+def test_evaluate_action_impact_is_atomic_for_mlflow_on_second_approach_failure(
+    tmp_path: Path,
+    second_case: str,
+    expected_exc: type[Exception],
+) -> None:
+    """Não registra runs no MLflow se qualquer abordagem falhar na validação."""
+    pytest.importorskip("mlflow")
+    splits_dir, mc_path, _ = _build_synthetic_validation_fixture(tmp_path)
+    out_dir = tmp_path / "atomic_out"
+    mlruns_dir = tmp_path / "mlruns_atomic"
+    tracking_uri = mlruns_dir.resolve().as_uri()
+
+    if second_case == "invalid_csv":
+        second_path = tmp_path / "invalid_second.csv"
+        pd.DataFrame(
+            [{"name_id": "img_001", "farm": 1, "true_score": 0.0, "pred_score": 1.5}]
+        ).to_csv(second_path, index=False)
+    else:
+        second_path = tmp_path / "missing_second.csv"
+
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("MLFLOW_TRACKING_URI", None)
+        with pytest.raises(expected_exc):
+            evaluate_action_impact(
+                {"multiclass": mc_path, "ordinal": second_path},
+                output_dir=out_dir,
+                split="val",
+                splits_dir=splits_dir,
+                verify_split=True,
+                log_mlflow=True,
+                tracking_uri=tracking_uri,
+                seed=42,
+            )
+
+        assert not out_dir.exists()
+        assert not mlruns_dir.exists()
+        runs_df = load_runs_dataframe(EXPERIMENT_MODULO_A, tracking_uri=tracking_uri)
+        assert runs_df.empty
 
 
 def test_parse_predictions_arg_valid_and_invalid() -> None:

@@ -461,7 +461,7 @@ def evaluate_action_impact(
 
     set_seed(seed)
 
-    approaches_report: dict[str, dict[str, Any]] = {}
+    prepared_approaches: list[tuple[str, Path, dict[str, Any]]] = []
     for approach, raw_path in predictions_by_approach.items():
         csv_path = Path(raw_path)
         pred_df = load_validation_predictions(
@@ -475,7 +475,10 @@ def evaluate_action_impact(
             pred_scores=pred_df["pred_score"].tolist(),
             farms=pred_df["farm"].tolist(),
         )
+        prepared_approaches.append((approach, csv_path, metrics))
 
+    approaches_report: dict[str, dict[str, Any]] = {}
+    for approach, csv_path, metrics in prepared_approaches:
         mlflow_run_id: str | None = None
         if log_mlflow:
             mlflow_run_id = _log_approach_to_mlflow(

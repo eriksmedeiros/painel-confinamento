@@ -55,7 +55,12 @@ def score_to_action(score: float | int) -> ManagementAction:
     if isinstance(score, bool) or not isinstance(score, Real):
         raise ValueError(f"Escore SDSU inválido: {score!r}. Valores aceitos: {SDSU_SCORES}.")
 
-    value = float(score)
+    try:
+        value = float(score)
+    except OverflowError as exc:
+        raise ValueError(
+            f"Escore SDSU inválido: {score!r}. Valores aceitos: {SDSU_SCORES}."
+        ) from exc
     if not math.isfinite(value) or value not in SDSU_SCORE_TO_ACTION:
         raise ValueError(f"Escore SDSU inválido: {score!r}. Valores aceitos: {SDSU_SCORES}.")
 
