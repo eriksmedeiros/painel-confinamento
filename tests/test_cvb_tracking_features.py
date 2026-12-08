@@ -1342,12 +1342,102 @@ def test_track_clip_frame_fallback_emits_one_record_per_frame_with_dominant_beha
         assert det.extraction_mode == "frame_fallback"
 
     assert [d.gt_behavior for d in dets] == ["eating", "lying", "eating"]
-    assert [d.frame_idx for d in dets] == [0, 6, 2]
+    assert [d.frame_idx for d in dets] == [0, 6, 12]
 
     # Without any GT -> gt_behavior=None, match_iou=0.0
     dets_no_gt = track_clip_frame_fallback("clip_fb", frames, clip_gt_df=None)
     assert len(dets_no_gt) == 3
     assert all(d.gt_behavior is None and d.match_iou == 0.0 for d in dets_no_gt)
+
+
+def test_frame_idx_monotonic_and_collision_free_on_empty_gt_frames(
+    tmp_path: Path,
+) -> None:
+    # 8 frames with stride 6 (seq_idx 0..7); GT only on seq_idx=0 (0) and seq_idx=1 (6).
+    # seq_idx=2..7 have no GT — notably seq_idx=6 must NOT collide with frame_idx=6.
+    frames = [
+        FrameRecord(
+            "clip_gap",
+            f"img_{1 + idx * 6:05d}",
+            tmp_path / f"clip_gap__img_{1 + idx * 6:05d}.jpg",
+            idx,
+        )
+        for idx in range(8)
+    ]
+    gt_df = pd.DataFrame(
+        [
+            {
+                "clip_id": "clip_gap",
+                "frame_idx": 0,
+                "frame_stem": "img_00001",
+                "gt_track_id": 1,
+                "behavior": "eating",
+                "x1_norm": 0.05,
+                "y1_norm": 0.10,
+                "x2_norm": 0.45,
+                "y2_norm": 0.50,
+            },
+            {
+                "clip_id": "clip_gap",
+                "frame_idx": 6,
+                "frame_stem": "img_00007",
+                "gt_track_id": 1,
+                "behavior": "standing",
+                "x1_norm": 0.05,
+                "y1_norm": 0.10,
+                "x2_norm": 0.45,
+                "y2_norm": 0.50,
+            },
+        ]
+    )
+    expected_indices = [0, 6, 12, 18, 24, 30, 36, 42]
+
+    # 1) frame_fallback
+    fb_dets = track_clip("clip_gap", frames, mode="frame_fallback", clip_gt_df=gt_df)
+    fb_indices = [d.frame_idx for d in fb_dets]
+    assert fb_indices == expected_indices
+    assert len(set(fb_indices)) == len(expected_indices)
+    assert all(fb_indices[i] < fb_indices[i + 1] for i in range(len(fb_indices) - 1))
+
+    # 2) bytetrack (2 detections per frame -> per-frame unique frame_idx strictly increasing)
+    bt_dets = track_clip(
+        "clip_gap",
+        frames,
+        mode="bytetrack",
+        clip_gt_df=gt_df,
+        model=_StubPersistentYoloModel(),
+    )
+    assert len(bt_dets) == 16
+    bt_per_frame = [bt_dets[2 * i].frame_idx for i in range(len(frames))]
+    assert bt_per_frame == expected_indices
+    assert all(bt_dets[2 * i].frame_idx == bt_dets[2 * i + 1].frame_idx for i in range(len(frames)))
+
+    # 3) Single non-zero GT frame (seq_idx=0 empty, seq_idx=1 has frame_idx=6)
+    gt_single_nonzero = gt_df.loc[gt_df["frame_stem"] == "img_00007"].copy()
+    fb_single = track_clip(
+        "clip_gap", frames[:4], mode="frame_fallback", clip_gt_df=gt_single_nonzero
+    )
+    assert [d.frame_idx for d in fb_single] == [0, 6, 12, 18]
+
+    # 4) Offset GT clip (seq_idx=0 -> 10, seq_idx=2 -> 22; empty at seq_idx=1 and seq_idx=3)
+    gt_offset = pd.DataFrame(
+        [
+            {
+                "clip_id": "clip_gap",
+                "frame_idx": 10,
+                "frame_stem": "img_00001",
+                "behavior": "eating",
+            },
+            {
+                "clip_id": "clip_gap",
+                "frame_idx": 22,
+                "frame_stem": "img_00013",
+                "behavior": "eating",
+            },
+        ]
+    )
+    fb_offset = track_clip("clip_gap", frames[:4], mode="frame_fallback", clip_gt_df=gt_offset)
+    assert [d.frame_idx for d in fb_offset] == [10, 16, 22, 28]
 
 
 def test_render_track_consistency_samples_generates_jpegs_and_guards_test_split(

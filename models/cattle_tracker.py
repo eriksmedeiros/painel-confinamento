@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -690,11 +690,59 @@ def _group_gt_by_frame_stem(clip_gt_df: pd.DataFrame | None) -> dict[str, pd.Dat
     }
 
 
-def _resolve_frame_idx(frame_record: FrameRecord, frame_gt: pd.DataFrame | None) -> int:
-    """Usa ``frame_idx`` do GT quando disponível; caso contrário ``frame_record.seq_idx``."""
+def _infer_frame_idx_mapping(
+    frame_records: Sequence[FrameRecord],
+    gt_by_stem: Mapping[str, pd.DataFrame],
+) -> tuple[int, int, int]:
+    """Infere ``(anchor_seq, anchor_gt, stride)`` consistente para ``frame_idx`` no clipe."""
+    pairs: list[tuple[int, int]] = []
+    for frame_record in frame_records:
+        frame_gt = gt_by_stem.get(frame_record.frame_stem)
+        if frame_gt is not None and not frame_gt.empty and "frame_idx" in frame_gt.columns:
+            raw_idx = frame_gt["frame_idx"].iloc[0]
+            if pd.notna(raw_idx):
+                pairs.append((int(frame_record.seq_idx), int(raw_idx)))
+
+    if not pairs:
+        return (0, 0, 1)
+
+    stride: int | None = None
+    for idx in range(len(pairs) - 1):
+        s1, g1 = pairs[idx]
+        s2, g2 = pairs[idx + 1]
+        delta_seq = s2 - s1
+        delta_gt = g2 - g1
+        if delta_seq > 0 and delta_gt > 0 and delta_gt % delta_seq == 0:
+            stride = delta_gt // delta_seq
+            break
+
+    if stride is None:
+        for seq_idx, gt_idx in pairs:
+            if seq_idx > 0 and gt_idx > 0 and gt_idx % seq_idx == 0:
+                stride = gt_idx // seq_idx
+                break
+
+    if stride is None:
+        stride = 1
+
+    anchor_seq, anchor_gt = pairs[0]
+    return (anchor_seq, anchor_gt, stride)
+
+
+def _resolve_frame_idx(
+    frame_record: FrameRecord,
+    frame_gt: pd.DataFrame | None,
+    *,
+    anchor_seq: int = 0,
+    anchor_gt: int = 0,
+    stride: int = 1,
+) -> int:
+    """Usa ``frame_idx`` do GT quando disponível; caso contrário extrapola com stride do clipe."""
     if frame_gt is not None and not frame_gt.empty and "frame_idx" in frame_gt.columns:
-        return int(frame_gt["frame_idx"].iloc[0])
-    return int(frame_record.seq_idx)
+        raw_idx = frame_gt["frame_idx"].iloc[0]
+        if pd.notna(raw_idx):
+            return int(raw_idx)
+    return int(anchor_gt + (int(frame_record.seq_idx) - anchor_seq) * stride)
 
 
 def _extract_normalized_boxes(result: Any, image_path: Path) -> np.ndarray:
@@ -792,6 +840,7 @@ def track_clip_bytetrack(
 
     filtered_gt = _filter_clip_gt(clip_gt_df, clip_id)
     gt_by_stem = _group_gt_by_frame_stem(filtered_gt)
+    anchor_seq, anchor_gt, frame_stride = _infer_frame_idx_mapping(frame_records, gt_by_stem)
 
     detections: list[TrackedDetection] = []
     for frame_record in frame_records:
@@ -853,7 +902,13 @@ def track_clip_bytetrack(
         else:
             gt_matches = [_UNMATCHED_GT] * len(valid_indices)
 
-        frame_idx = _resolve_frame_idx(frame_record, frame_gt)
+        frame_idx = _resolve_frame_idx(
+            frame_record,
+            frame_gt,
+            anchor_seq=anchor_seq,
+            anchor_gt=anchor_gt,
+            stride=frame_stride,
+        )
         for local_i, orig_idx in enumerate(valid_indices):
             match = gt_matches[local_i]
             box = valid_boxes[local_i]
@@ -894,13 +949,20 @@ def track_clip_native(
 
     filtered_gt = _filter_clip_gt(clip_gt_df, clip_id)
     gt_by_stem = _group_gt_by_frame_stem(filtered_gt)
+    anchor_seq, anchor_gt, frame_stride = _infer_frame_idx_mapping(frame_records, gt_by_stem)
 
     detections: list[TrackedDetection] = []
     for frame_record in frame_records:
         frame_gt = gt_by_stem.get(frame_record.frame_stem)
         if frame_gt is None or frame_gt.empty:
             continue
-        frame_idx = _resolve_frame_idx(frame_record, frame_gt)
+        frame_idx = _resolve_frame_idx(
+            frame_record,
+            frame_gt,
+            anchor_seq=anchor_seq,
+            anchor_gt=anchor_gt,
+            stride=frame_stride,
+        )
         for row in frame_gt.itertuples(index=False):
             gt_tid = int(row.gt_track_id)
             raw_beh = row.behavior
@@ -933,6 +995,7 @@ def track_clip_frame_fallback(
     """Emite 1 registro de quadro inteiro por frame com comportamento dominante (ADR-0011)."""
     filtered_gt = _filter_clip_gt(clip_gt_df, clip_id)
     gt_by_stem = _group_gt_by_frame_stem(filtered_gt)
+    anchor_seq, anchor_gt, frame_stride = _infer_frame_idx_mapping(frame_records, gt_by_stem)
 
     has_clip_gt = filtered_gt is not None and not filtered_gt.empty
     clip_dominant = (
@@ -952,7 +1015,13 @@ def track_clip_frame_fallback(
         )
         gt_behavior = select_dominant_behavior(frame_behaviors, fallback=clip_dominant)
         match_iou = 1.0 if (has_frame_gt or has_clip_gt) else 0.0
-        frame_idx = _resolve_frame_idx(frame_record, frame_gt)
+        frame_idx = _resolve_frame_idx(
+            frame_record,
+            frame_gt,
+            anchor_seq=anchor_seq,
+            anchor_gt=anchor_gt,
+            stride=frame_stride,
+        )
 
         detections.append(
             TrackedDetection(
