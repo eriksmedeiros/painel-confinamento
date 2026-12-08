@@ -19,6 +19,15 @@ from data.cvb_gt_index import (
     validate_cvb_gt_index,
 )
 from data.splits import CVB_COLUMNS, VALID_SPLITS, load_cvb_split
+from models.cattle_tracker import (
+    FrameRecord,
+    GtMatch,
+    compute_iou_matrix,
+    evaluate_track_consistency,
+    group_frames_by_clip,
+    match_detections_to_gt,
+    parse_flat_frame_stem,
+)
 
 
 def _snapshot_tree(root: Path) -> dict[str, str]:
@@ -477,3 +486,412 @@ def test_cli_main_generates_parquet_and_returns_zero(
     assert stdout_payload == file_payload
     assert stdout_payload["total_rows"] == 6
     assert validate_cvb_gt_index(output_path, splits_dir=splits_dir)["total_rows"] == 6
+
+
+# ---------------------------------------------------------------------------
+# Task 3 — models/cattle_tracker.py (Parte 1: 3.1 & 3.2)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_flat_frame_stem_valid_and_invalid() -> None:
+    assert parse_flat_frame_stem("clip_a__img_00001.jpg") == ("clip_a", "img_00001")
+    assert parse_flat_frame_stem(Path("images/val/clip_b__img_00007.jpeg")) == (
+        "clip_b",
+        "img_00007",
+    )
+    # Multiple "__" in clip_id: rsplit on last "__"
+    assert parse_flat_frame_stem("rec_1__sub__img_00013.png") == (
+        "rec_1__sub",
+        "img_00013",
+    )
+
+    for bad_name in (
+        "no_separator.jpg",
+        "__img_00001.jpg",
+        "clip_a__.jpg",
+        "   __img_00001.jpg",
+        "clip_a__   .jpg",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            parse_flat_frame_stem(bad_name)
+
+
+def test_group_frames_by_clip_from_sequence_directory_and_duplicates(tmp_path: Path) -> None:
+    # Sequence input in scrambled order across multiple clips
+    paths = [
+        Path("images/val/clip_b__img_00013.jpg"),
+        Path("images/val/clip_a__img_00445.png"),
+        Path("images/val/clip_a__img_00001.jpg"),
+        Path("images/val/clip_b__img_00001.jpeg"),
+        Path("images/val/clip_a__img_00007.jpg"),
+    ]
+    grouped = group_frames_by_clip(paths)
+
+    assert list(grouped.keys()) == ["clip_a", "clip_b"]
+    assert grouped["clip_a"] == [
+        FrameRecord(
+            clip_id="clip_a",
+            frame_stem="img_00001",
+            image_path=Path("images/val/clip_a__img_00001.jpg"),
+            seq_idx=0,
+        ),
+        FrameRecord(
+            clip_id="clip_a",
+            frame_stem="img_00007",
+            image_path=Path("images/val/clip_a__img_00007.jpg"),
+            seq_idx=1,
+        ),
+        FrameRecord(
+            clip_id="clip_a",
+            frame_stem="img_00445",
+            image_path=Path("images/val/clip_a__img_00445.png"),
+            seq_idx=2,
+        ),
+    ]
+    assert [r.frame_stem for r in grouped["clip_b"]] == ["img_00001", "img_00013"]
+    assert [r.seq_idx for r in grouped["clip_b"]] == [0, 1]
+
+    # Directory input: ignores non-image files
+    val_dir = tmp_path / "images" / "val"
+    val_dir.mkdir(parents=True)
+    (val_dir / "clip_z__img_00007.jpg").write_bytes(b"fake")
+    (val_dir / "clip_z__img_00001.JPG").write_bytes(b"fake")
+    (val_dir / "clip_a__img_00001.png").write_bytes(b"fake")
+    (val_dir / "notes.txt").write_text("ignore me", encoding="utf-8")
+
+    grouped_dir = group_frames_by_clip(val_dir)
+    assert list(grouped_dir.keys()) == ["clip_a", "clip_z"]
+    assert [r.frame_stem for r in grouped_dir["clip_z"]] == ["img_00001", "img_00007"]
+    assert [r.seq_idx for r in grouped_dir["clip_z"]] == [0, 1]
+
+    # Duplicate frame_stem inside same clip -> ValueError
+    with pytest.raises(ValueError, match="duplicado"):
+        group_frames_by_clip(
+            [
+                Path("images/val/clip_a__img_00001.jpg"),
+                Path("images/val/clip_a__img_00001.png"),
+            ]
+        )
+
+
+def test_compute_iou_matrix_exact_partial_degenerate_and_empty() -> None:
+    boxes_a = np.array(
+        [
+            [0.0, 0.0, 0.5, 0.5],  # valid
+            [0.6, 0.6, 0.9, 0.9],  # disjoint from box 0
+            [0.2, 0.2, 0.2, 0.5],  # degenerate (zero width)
+        ],
+        dtype=np.float64,
+    )
+    boxes_b = np.array(
+        [
+            [0.0, 0.0, 0.5, 0.5],  # identical to a[0]
+            [0.25, 0.25, 0.75, 0.75],  # overlap a[0]: inter=0.0625, union=0.4375 -> 1/7
+            [0.5, 0.5, 0.3, 0.8],  # degenerate (x2 < x1)
+        ],
+        dtype=np.float64,
+    )
+
+    iou = compute_iou_matrix(boxes_a, boxes_b)
+    assert iou.shape == (3, 3)
+    assert iou.dtype == np.float64
+    assert iou[0, 0] == pytest.approx(1.0)
+    assert iou[0, 1] == pytest.approx(1.0 / 7.0)
+    assert iou[0, 2] == pytest.approx(0.0)
+    assert iou[1, 0] == pytest.approx(0.0)
+    assert iou[2, 0] == pytest.approx(0.0)
+    assert iou[2, 1] == pytest.approx(0.0)
+    assert iou[2, 2] == pytest.approx(0.0)
+
+    # Empty inputs
+    empty = np.empty((0, 4), dtype=np.float64)
+    assert compute_iou_matrix(empty, boxes_b).shape == (0, 3)
+    assert compute_iou_matrix(boxes_a, empty).shape == (3, 0)
+    assert compute_iou_matrix(empty, empty).shape == (0, 0)
+
+    # Invalid shape
+    with pytest.raises(ValueError):
+        compute_iou_matrix(np.zeros((2, 3)), boxes_b)
+
+
+def test_match_detections_to_gt_greedy_one_to_one_ties_and_unmatched() -> None:
+    gt_df = pd.DataFrame(
+        [
+            {
+                "gt_track_id": 10,
+                "behavior": "eating",
+                "x1_norm": 0.0,
+                "y1_norm": 0.0,
+                "x2_norm": 0.4,
+                "y2_norm": 0.4,
+            },
+            {
+                "gt_track_id": 20,
+                "behavior": "lying",
+                "x1_norm": 0.5,
+                "y1_norm": 0.5,
+                "x2_norm": 0.9,
+                "y2_norm": 0.9,
+            },
+        ]
+    )
+
+    # det 0 overlaps gt 0 with IoU < det 1; det 1 matches gt 0 perfectly;
+    # det 2 is far away (IoU = 0.0)
+    det_boxes = np.array(
+        [
+            [0.05, 0.0, 0.45, 0.4],  # overlaps gt 0 (~0.78), loses to det 1 (1.0)
+            [0.0, 0.0, 0.4, 0.4],  # exact match to gt 0 (IoU = 1.0)
+            [0.92, 0.92, 1.0, 1.0],  # no overlap
+            [0.5, 0.5, 0.85, 0.85],  # overlaps gt 1: area=0.1225 / 0.16 = 0.765625
+        ],
+        dtype=np.float64,
+    )
+
+    matches = match_detections_to_gt(det_boxes, gt_df, iou_threshold=0.50)
+    assert len(matches) == 4
+    # det 0 lost gt 0 to det 1 and cannot reuse gt 0
+    assert matches[0] == GtMatch(gt_track_id=-1, gt_behavior=None, match_iou=0.0, gt_row_idx=None)
+    assert matches[1].gt_track_id == 10
+    assert matches[1].gt_behavior == "eating"
+    assert matches[1].match_iou == pytest.approx(1.0)
+    assert matches[1].gt_row_idx == 0
+    assert matches[2] == GtMatch(gt_track_id=-1, gt_behavior=None, match_iou=0.0, gt_row_idx=None)
+    assert matches[3].gt_track_id == 20
+    assert matches[3].gt_behavior == "lying"
+    assert matches[3].match_iou == pytest.approx(0.1225 / 0.16)
+    assert matches[3].gt_row_idx == 1
+
+    # Deterministic tie-breaking: identical boxes -> (0 -> 0), (1 -> 1)
+    tied_gt = pd.DataFrame(
+        [
+            {
+                "gt_track_id": 100,
+                "behavior": "standing",
+                "x1_norm": 0.1,
+                "y1_norm": 0.1,
+                "x2_norm": 0.5,
+                "y2_norm": 0.5,
+            },
+            {
+                "gt_track_id": 200,
+                "behavior": "walking",
+                "x1_norm": 0.1,
+                "y1_norm": 0.1,
+                "x2_norm": 0.5,
+                "y2_norm": 0.5,
+            },
+        ]
+    )
+    tied_dets = np.array([[0.1, 0.1, 0.5, 0.5], [0.1, 0.1, 0.5, 0.5]])
+    tied_matches = match_detections_to_gt(tied_dets, tied_gt, iou_threshold=0.50)
+    assert [m.gt_track_id for m in tied_matches] == [100, 200]
+    assert [m.gt_row_idx for m in tied_matches] == [0, 1]
+
+    # Empty dets / empty gt
+    assert match_detections_to_gt([], gt_df) == []
+    empty_gt = gt_df.iloc[0:0]
+    assert match_detections_to_gt(det_boxes[:2], empty_gt) == [
+        GtMatch(gt_track_id=-1, gt_behavior=None, match_iou=0.0, gt_row_idx=None),
+        GtMatch(gt_track_id=-1, gt_behavior=None, match_iou=0.0, gt_row_idx=None),
+    ]
+
+    # Invalid iou_threshold
+    for bad_thr in (0.0, -0.5, 1.01):
+        with pytest.raises(ValueError):
+            match_detections_to_gt(det_boxes, gt_df, iou_threshold=bad_thr)
+
+
+def test_evaluate_track_consistency_metrics_and_edge_cases() -> None:
+    # Scenario on val split:
+    # clip_1:
+    #   track 1: frames 0, 6 -> gt 10, gt 10 (length 2, majority=2)
+    #   track 2: frames 12, 18, 24 -> gt 10, gt 20, gt 20 (length 3, majority=2)
+    #   unmatched det on track 3: frame 0 -> gt -1, match_iou 0.0 (length 1)
+    #   invalid track_id -1: frame 6 -> ignored from track metrics
+    #
+    # For gt 10 in clip_1: frames 0 (t1), 6 (t1), 12 (t2) -> 2 distinct tracks, 1 ID switch
+    # For gt 20 in clip_1: frames 18 (t2), 24 (t2) -> 1 distinct track, 0 ID switches
+    tracks_df = pd.DataFrame(
+        [
+            {
+                "clip_id": "clip_1",
+                "split": "val",
+                "frame_idx": 0,
+                "frame_stem": "img_00001",
+                "track_id": 1,
+                "gt_track_id": 10,
+                "match_iou": 0.85,
+            },
+            {
+                "clip_id": "clip_1",
+                "split": "val",
+                "frame_idx": 6,
+                "frame_stem": "img_00007",
+                "track_id": 1,
+                "gt_track_id": 10,
+                "match_iou": 0.80,
+            },
+            {
+                "clip_id": "clip_1",
+                "split": "val",
+                "frame_idx": 12,
+                "frame_stem": "img_00013",
+                "track_id": 2,
+                "gt_track_id": 10,
+                "match_iou": 0.75,
+            },
+            {
+                "clip_id": "clip_1",
+                "split": "val",
+                "frame_idx": 18,
+                "frame_stem": "img_00019",
+                "track_id": 2,
+                "gt_track_id": 20,
+                "match_iou": 0.90,
+            },
+            {
+                "clip_id": "clip_1",
+                "split": "val",
+                "frame_idx": 24,
+                "frame_stem": "img_00025",
+                "track_id": 2,
+                "gt_track_id": 20,
+                "match_iou": 0.88,
+            },
+            {
+                "clip_id": "clip_1",
+                "split": "val",
+                "frame_idx": 0,
+                "frame_stem": "img_00001",
+                "track_id": 3,
+                "gt_track_id": -1,
+                "match_iou": 0.0,
+            },
+            {
+                "clip_id": "clip_1",
+                "split": "val",
+                "frame_idx": 6,
+                "frame_stem": "img_00007",
+                "track_id": -1,
+                "gt_track_id": -1,
+                "match_iou": 0.0,
+            },
+        ]
+    )
+
+    gt_df = pd.DataFrame(
+        [
+            {"clip_id": "clip_1", "split": "val", "frame_stem": "img_00001", "gt_track_id": 10},
+            {"clip_id": "clip_1", "split": "val", "frame_stem": "img_00007", "gt_track_id": 10},
+            {"clip_id": "clip_1", "split": "val", "frame_stem": "img_00013", "gt_track_id": 10},
+            {"clip_id": "clip_1", "split": "val", "frame_stem": "img_00019", "gt_track_id": 20},
+            {"clip_id": "clip_1", "split": "val", "frame_stem": "img_00025", "gt_track_id": 20},
+            # One missed GT row -> coverage = 5 / 6
+            {"clip_id": "clip_1", "split": "val", "frame_stem": "img_00031", "gt_track_id": 20},
+        ]
+    )
+
+    metrics = evaluate_track_consistency(tracks_df, gt_df=gt_df)
+    assert metrics["num_clips"] == 1
+    assert metrics["num_detections"] == 7
+    assert metrics["num_tracks"] == 3  # tracks 1, 2, 3 (track -1 ignored)
+    assert metrics["track_length_mean"] == pytest.approx(2.0)  # (2 + 3 + 1) / 3
+    assert metrics["track_length_median"] == pytest.approx(2.0)
+    assert metrics["track_length_min"] == 1
+    assert metrics["track_length_max"] == 3
+    assert metrics["gt_match_rate"] == pytest.approx(5.0 / 7.0)
+    assert metrics["track_purity"] == pytest.approx((2 + 2) / 5.0)  # 0.8
+    assert metrics["fragmentation"] == pytest.approx((2 + 1) / 2.0)  # 1.5
+    assert metrics["id_switches"] == 1
+    assert metrics["gt_coverage_rate"] == pytest.approx(5.0 / 6.0)
+
+    # Without gt_df -> gt_coverage_rate is None
+    metrics_no_gt = evaluate_track_consistency(tracks_df, gt_df=None)
+    assert metrics_no_gt["gt_coverage_rate"] is None
+
+    # Empty tracks_df -> safe zero values
+    empty_metrics = evaluate_track_consistency(tracks_df.iloc[0:0], gt_df=None)
+    assert empty_metrics == {
+        "num_clips": 0,
+        "num_detections": 0,
+        "num_tracks": 0,
+        "track_length_mean": 0.0,
+        "track_length_median": 0.0,
+        "track_length_min": 0,
+        "track_length_max": 0,
+        "gt_match_rate": 0.0,
+        "track_purity": 0.0,
+        "fragmentation": 0.0,
+        "id_switches": 0,
+        "gt_coverage_rate": None,
+    }
+
+    # Multi-clip isolation: identical track_id/gt_track_id across different clips stay separate
+    multi_clip = pd.DataFrame(
+        [
+            {
+                "clip_id": "clip_a",
+                "split": "val",
+                "frame_idx": 0,
+                "frame_stem": "img_00001",
+                "track_id": 1,
+                "gt_track_id": 10,
+                "match_iou": 0.9,
+            },
+            {
+                "clip_id": "clip_b",
+                "split": "val",
+                "frame_idx": 0,
+                "frame_stem": "img_00001",
+                "track_id": 1,
+                "gt_track_id": 10,
+                "match_iou": 0.9,
+            },
+        ]
+    )
+    multi_metrics = evaluate_track_consistency(multi_clip, gt_df=None)
+    assert multi_metrics["num_clips"] == 2
+    assert multi_metrics["num_tracks"] == 2
+    assert multi_metrics["track_length_mean"] == pytest.approx(1.0)
+    assert multi_metrics["track_purity"] == pytest.approx(1.0)
+    assert multi_metrics["fragmentation"] == pytest.approx(1.0)
+    assert multi_metrics["id_switches"] == 0
+
+
+def test_evaluate_track_consistency_enforces_rnf02_split_guard() -> None:
+    base_track = pd.DataFrame(
+        [
+            {
+                "clip_id": "clip_1",
+                "split": "val",
+                "frame_idx": 0,
+                "frame_stem": "img_00001",
+                "track_id": 1,
+                "gt_track_id": 10,
+                "match_iou": 0.9,
+            }
+        ]
+    )
+    test_track = base_track.assign(split="test")
+    train_track = base_track.assign(split="train")
+    test_gt = pd.DataFrame(
+        [{"clip_id": "clip_1", "split": "test", "frame_stem": "img_00001", "gt_track_id": 10}]
+    )
+
+    # split == "test" in tracks_df -> ValueError
+    with pytest.raises(ValueError, match="test|split|RNF02"):
+        evaluate_track_consistency(test_track)
+
+    # split == "train" outside default allowed_splits=("val",) -> ValueError
+    with pytest.raises(ValueError, match="split"):
+        evaluate_track_consistency(train_track)
+
+    # split == "test" in gt_df -> ValueError
+    with pytest.raises(ValueError, match="test|split|RNF02"):
+        evaluate_track_consistency(base_track, gt_df=test_gt)
+
+    # Even if someone passes "test" in allowed_splits, RNF02 forbids test split here
+    with pytest.raises(ValueError, match="test|RNF02"):
+        evaluate_track_consistency(test_track, allowed_splits=("val", "test"))
