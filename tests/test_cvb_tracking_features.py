@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from PIL import Image
 
 from data.cvb_gt_index import (
     DEFAULT_GT_INDEX_PATH,
@@ -20,13 +21,29 @@ from data.cvb_gt_index import (
 )
 from data.splits import CVB_COLUMNS, VALID_SPLITS, load_cvb_split
 from models.cattle_tracker import (
+    DEFAULT_CROP_PADDING,
+    DEFAULT_FEATURE_BACKBONE,
+    DEFAULT_IMAGE_SIZE,
+    TRACKS_PARQUET_COLUMNS,
+    VALID_EXTRACTION_MODES,
+    CattleFeatureExtractor,
     FrameRecord,
     GtMatch,
+    TrackedDetection,
+    UltralyticsClipTracker,
     compute_iou_matrix,
+    crop_with_padding,
     evaluate_track_consistency,
     group_frames_by_clip,
     match_detections_to_gt,
     parse_flat_frame_stem,
+    render_track_consistency_samples,
+    reset_tracker_state,
+    select_dominant_behavior,
+    track_clip,
+    track_clip_bytetrack,
+    track_clip_frame_fallback,
+    track_clip_native,
 )
 
 
@@ -895,3 +912,521 @@ def test_evaluate_track_consistency_enforces_rnf02_split_guard() -> None:
     # Even if someone passes "test" in allowed_splits, RNF02 forbids test split here
     with pytest.raises(ValueError, match="test|RNF02"):
         evaluate_track_consistency(test_track, allowed_splits=("val", "test"))
+
+
+# ---------------------------------------------------------------------------
+# Task 4 — models/cattle_tracker.py (Parte 2: 3.3, 3.4 & 3.5)
+# ---------------------------------------------------------------------------
+
+
+def _make_rgb_image(
+    width: int = 160, height: int = 120, color: tuple[int, int, int] = (80, 120, 60)
+) -> Image.Image:
+    """Cria imagem RGB sintética determinística para testes em CPU."""
+    rng = np.random.default_rng(42)
+    arr = rng.integers(0, 255, size=(height, width, 3), dtype=np.uint8)
+    arr[:10, :10] = np.array(color, dtype=np.uint8)
+    return Image.fromarray(arr, mode="RGB")
+
+
+def test_task4_public_constants_match_contract() -> None:
+    assert VALID_EXTRACTION_MODES == ("bytetrack", "native", "frame_fallback")
+    assert TRACKS_PARQUET_COLUMNS == (
+        "clip_id",
+        "split",
+        "frame_idx",
+        "frame_stem",
+        "track_id",
+        "x1_norm",
+        "y1_norm",
+        "x2_norm",
+        "y2_norm",
+        "cx",
+        "cy",
+        "w",
+        "h",
+        "conf",
+        "feature_row_idx",
+        "gt_track_id",
+        "gt_behavior",
+        "match_iou",
+        "extraction_mode",
+    )
+    assert DEFAULT_FEATURE_BACKBONE == "resnet18"
+    assert DEFAULT_CROP_PADDING == pytest.approx(0.10)
+    assert DEFAULT_IMAGE_SIZE == 224
+
+
+def test_crop_with_padding_clamping_and_non_empty() -> None:
+    image = _make_rgb_image(width=100, height=80)
+
+    # Interior box: [20, 20, 60, 40] -> w=40, h=20 -> pad_x=4, pad_y=2 -> [16, 18, 64, 42] => 48x24
+    interior = crop_with_padding(image, (0.2, 0.25, 0.6, 0.5), padding=0.10)
+    assert interior.mode == "RGB"
+    assert interior.size == (48, 24)
+
+    # Edge box touching borders: must clamp strictly to [0, W] x [0, H]
+    border = crop_with_padding(image, (0.0, 0.0, 0.5, 0.5), padding=0.25)
+    assert border.size[0] <= 100
+    assert border.size[1] <= 80
+    assert border.size == (63, 50)
+
+    # Degenerate zero-area box at far corner -> still returns >= 1x1 crop
+    tiny = crop_with_padding(image, (1.0, 1.0, 1.0, 1.0), padding=0.10)
+    assert tiny.size[0] >= 1
+    assert tiny.size[1] >= 1
+
+
+def test_cattle_feature_extractor_crops_and_full_frame_contract() -> None:
+    extractor = CattleFeatureExtractor(
+        model_name="resnet18",
+        pretrained=False,
+        device="cpu",
+        crop_padding=0.10,
+        image_size=224,
+        batch_size=2,
+    )
+    assert extractor.feature_dim == 512
+    assert extractor.model.training is False
+    assert all(not param.requires_grad for param in extractor.model.parameters())
+
+    image = _make_rgb_image(width=200, height=150)
+
+    # Empty boxes -> (0, 512) float16
+    empty_feats = extractor.extract_crops(image, [])
+    assert isinstance(empty_feats, np.ndarray)
+    assert empty_feats.shape == (0, 512)
+    assert empty_feats.dtype == np.float16
+
+    # Multiple boxes (exceeding batch_size=2 to test batching) including edge box
+    boxes = [
+        (0.0, 0.0, 0.4, 0.4),
+        (0.25, 0.25, 0.75, 0.75),
+        (0.8, 0.8, 1.0, 1.0),
+    ]
+    crop_feats = extractor.extract_crops(image, boxes)
+    assert isinstance(crop_feats, np.ndarray)
+    assert crop_feats.shape == (3, 512)
+    assert crop_feats.dtype == np.float16
+    assert np.all(np.isfinite(crop_feats))
+
+    # Full-frame fallback mode -> (1, 512) float16 with identical feature dimension D
+    full_feats = extractor.extract_full_frame(image)
+    assert isinstance(full_feats, np.ndarray)
+    assert full_feats.shape == (1, 512)
+    assert full_feats.dtype == np.float16
+    assert np.all(np.isfinite(full_feats))
+    assert full_feats.shape[1] == crop_feats.shape[1]
+
+
+def test_select_dominant_behavior_rules() -> None:
+    # Prioritizes informative behavior over hidden/none
+    assert select_dominant_behavior(["hidden", "hidden", "eating"]) == "eating"
+    assert select_dominant_behavior(["none", "None", "standing"]) == "standing"
+
+    # Deterministic lexicographical tie-breaker
+    assert select_dominant_behavior(["walking", "eating"]) == "eating"
+
+    # Falls back to hidden/none only if no informative behaviors exist
+    assert select_dominant_behavior(["hidden", "hidden"]) == "hidden"
+
+    # Ignores None/empty and uses fallback when nothing remains
+    assert select_dominant_behavior([None, "", "   "], fallback="lying") == "lying"
+    assert select_dominant_behavior([], fallback=None) is None
+
+
+class _StubBoxes:
+    """Stub compatível com ``ultralytics.engine.results.Boxes``."""
+
+    def __init__(
+        self,
+        xyxyn: np.ndarray,
+        conf: np.ndarray,
+        track_ids: np.ndarray,
+    ) -> None:
+        self.xyxyn = xyxyn
+        self.conf = conf
+        self.id = track_ids
+
+    def __len__(self) -> int:
+        return int(len(self.xyxyn))
+
+
+class _StubResult:
+    """Stub compatível com ``ultralytics.engine.results.Results``."""
+
+    def __init__(self, boxes: _StubBoxes, orig_shape: tuple[int, int] = (120, 160)) -> None:
+        self.boxes = boxes
+        self.orig_shape = orig_shape
+
+
+class _StubPredictor:
+    """Stub de predictor com lista ``trackers`` para testar reset de estado."""
+
+    def __init__(self) -> None:
+        self.trackers: list[dict[str, Any]] = []
+
+
+class _StubPersistentYoloModel:
+    """Stub YOLO que mantém contador persistente de track IDs até ser resetado."""
+
+    def __init__(self) -> None:
+        self.predictor: _StubPredictor | None = None
+        self.reset_calls: int = 0
+        self.track_calls: list[dict[str, Any]] = []
+        self._next_id: int = 1
+        self._active_clip_ids: list[int] = []
+
+    def reset_tracker(self) -> None:
+        self.reset_calls += 1
+        self._next_id = 1
+        self._active_clip_ids = []
+        if self.predictor is not None:
+            self.predictor.trackers = []
+
+    def track(
+        self,
+        source: str,
+        *,
+        persist: bool = False,
+        tracker: str = "bytetrack.yaml",
+        conf: float = 0.25,
+        imgsz: int = 640,
+        device: str | None = None,
+        verbose: bool = False,
+    ) -> list[_StubResult]:
+        self.track_calls.append(
+            {
+                "source": source,
+                "persist": persist,
+                "tracker": tracker,
+                "conf": conf,
+                "imgsz": imgsz,
+                "device": device,
+                "verbose": verbose,
+            }
+        )
+        if self.predictor is None:
+            self.predictor = _StubPredictor()
+        if not self.predictor.trackers:
+            # First frame after reset: allocate fresh IDs starting from 1
+            first_id = self._next_id
+            second_id = self._next_id + 1
+            self._next_id += 2
+            self._active_clip_ids = [first_id, second_id]
+            self.predictor.trackers.append({"ids": list(self._active_clip_ids)})
+        elif persist:
+            # Subsequent frame in same clip: reuse persistent IDs
+            self._active_clip_ids = list(self.predictor.trackers[0]["ids"])
+        else:
+            first_id = self._next_id
+            second_id = self._next_id + 1
+            self._next_id += 2
+            self._active_clip_ids = [first_id, second_id]
+
+        boxes = _StubBoxes(
+            xyxyn=np.array(
+                [
+                    [0.05, 0.10, 0.45, 0.50],
+                    [0.55, 0.40, 0.95, 0.90],
+                ],
+                dtype=np.float32,
+            ),
+            conf=np.array([0.92, 0.85], dtype=np.float32),
+            track_ids=np.array(self._active_clip_ids, dtype=np.float32),
+        )
+        return [_StubResult(boxes)]
+
+
+def test_bytetrack_resets_tracker_state_across_clip_boundaries(tmp_path: Path) -> None:
+    frames_a = [
+        FrameRecord("clip_A", "img_00001", tmp_path / "clip_A__img_00001.jpg", 0),
+        FrameRecord("clip_A", "img_00007", tmp_path / "clip_A__img_00007.jpg", 1),
+    ]
+    frames_b = [
+        FrameRecord("clip_B", "img_00001", tmp_path / "clip_B__img_00001.jpg", 0),
+        FrameRecord("clip_B", "img_00007", tmp_path / "clip_B__img_00007.jpg", 1),
+    ]
+
+    gt_a = pd.DataFrame(
+        [
+            {
+                "clip_id": "clip_A",
+                "frame_idx": 0,
+                "frame_stem": "img_00001",
+                "gt_track_id": 10,
+                "behavior": "eating",
+                "x1_norm": 0.05,
+                "y1_norm": 0.10,
+                "x2_norm": 0.45,
+                "y2_norm": 0.50,
+            },
+            {
+                "clip_id": "clip_A",
+                "frame_idx": 6,
+                "frame_stem": "img_00007",
+                "gt_track_id": 10,
+                "behavior": "eating",
+                "x1_norm": 0.05,
+                "y1_norm": 0.10,
+                "x2_norm": 0.45,
+                "y2_norm": 0.50,
+            },
+        ]
+    )
+
+    model = _StubPersistentYoloModel()
+    tracker = UltralyticsClipTracker(model, tracker_config="bytetrack.yaml", conf=0.30, imgsz=640)
+
+    dets_a = tracker.track_clip("clip_A", frames_a, clip_gt_df=gt_a)
+    assert model.reset_calls == 1
+    assert model.predictor is not None
+    assert len(model.predictor.trackers) == 1
+
+    # Simulate stale high ID in tracker state before clip_B to prove reset clears it
+    model.predictor.trackers[0]["ids"] = [999, 1000]
+
+    dets_b = track_clip(
+        "clip_B",
+        frames_b,
+        mode="bytetrack",
+        model=model,
+        tracker_config="bytetrack.yaml",
+        conf=0.30,
+    )
+    assert model.reset_calls == 2
+    assert len(dets_a) == 4
+    assert len(dets_b) == 4
+
+    # All calls used persist=True
+    assert all(call["persist"] is True for call in model.track_calls)
+
+    # IDs in clip_B started fresh (1, 2) and did NOT inherit 999/1000 from clip_A
+    assert {d.track_id for d in dets_a} == {1, 2}
+    assert {d.track_id for d in dets_b} == {1, 2}
+    assert all(d.extraction_mode == "bytetrack" for d in dets_a + dets_b)
+
+    # GT matching worked for box 0 in clip_A, unmatched for box 1
+    assert dets_a[0].gt_track_id == 10
+    assert dets_a[0].gt_behavior == "eating"
+    assert dets_a[0].match_iou == pytest.approx(1.0)
+    assert dets_a[0].frame_idx == 0
+    assert dets_a[1].gt_track_id == -1
+    assert dets_a[1].gt_behavior is None
+    assert dets_a[1].match_iou == pytest.approx(0.0)
+    assert dets_a[2].frame_idx == 6
+
+    # Direct reset_tracker_state clears predictor even on plain object without reset_tracker()
+    class _PlainModel:
+        def __init__(self) -> None:
+            self.predictor = _StubPredictor()
+            self.predictor.trackers.append({"state": "stale"})
+
+    plain = _PlainModel()
+    reset_tracker_state(plain)
+    assert plain.predictor is None
+
+    # Invalid mode rejected
+    with pytest.raises(ValueError, match="mode|modo"):
+        track_clip("clip_A", frames_a, mode="unknown_mode")
+
+    # Missing model in bytetrack mode rejected
+    with pytest.raises(ValueError, match="model"):
+        track_clip_bytetrack("clip_A", frames_a, model=None)
+
+
+def test_track_clip_native_preserves_gt_contract(tmp_path: Path) -> None:
+    frames = [
+        FrameRecord("clip_val", "img_00001", tmp_path / "clip_val__img_00001.jpg", 0),
+        FrameRecord("clip_val", "img_00007", tmp_path / "clip_val__img_00007.jpg", 1),
+    ]
+    gt_df = pd.DataFrame(
+        [
+            {
+                "clip_id": "clip_val",
+                "frame_idx": 0,
+                "frame_stem": "img_00001",
+                "gt_track_id": 7,
+                "behavior": "drinking",
+                "x1_norm": 0.1,
+                "y1_norm": 0.2,
+                "x2_norm": 0.5,
+                "y2_norm": 0.8,
+            },
+            {
+                "clip_id": "clip_val",
+                "frame_idx": 6,
+                "frame_stem": "img_00007",
+                "gt_track_id": 7,
+                "behavior": "standing",
+                "x1_norm": 0.15,
+                "y1_norm": 0.25,
+                "x2_norm": 0.55,
+                "y2_norm": 0.85,
+            },
+            # Different clip_id row must be ignored
+            {
+                "clip_id": "other_clip",
+                "frame_idx": 0,
+                "frame_stem": "img_00001",
+                "gt_track_id": 99,
+                "behavior": "walking",
+                "x1_norm": 0.0,
+                "y1_norm": 0.0,
+                "x2_norm": 0.5,
+                "y2_norm": 0.5,
+            },
+        ]
+    )
+
+    dets = track_clip("clip_val", frames, mode="native", clip_gt_df=gt_df)
+    assert len(dets) == 2
+    assert dets[0] == TrackedDetection(
+        frame_idx=0,
+        frame_stem="img_00001",
+        track_id=7,
+        x1_norm=pytest.approx(0.1),
+        y1_norm=pytest.approx(0.2),
+        x2_norm=pytest.approx(0.5),
+        y2_norm=pytest.approx(0.8),
+        conf=1.0,
+        gt_track_id=7,
+        gt_behavior="drinking",
+        match_iou=1.0,
+        extraction_mode="native",
+    )
+    assert dets[1].frame_idx == 6
+    assert dets[1].track_id == 7
+    assert dets[1].gt_behavior == "standing"
+    assert dets[1].extraction_mode == "native"
+
+    with pytest.raises(ValueError, match="clip_gt_df"):
+        track_clip_native("clip_val", frames, clip_gt_df=None)  # type: ignore[arg-type]
+
+
+def test_track_clip_frame_fallback_emits_one_record_per_frame_with_dominant_behavior(
+    tmp_path: Path,
+) -> None:
+    frames = [
+        FrameRecord("clip_fb", "img_00001", tmp_path / "clip_fb__img_00001.jpg", 0),
+        FrameRecord("clip_fb", "img_00007", tmp_path / "clip_fb__img_00007.jpg", 1),
+        FrameRecord("clip_fb", "img_00013", tmp_path / "clip_fb__img_00013.jpg", 2),
+    ]
+    # img_00001: eating x2, standing x1 -> dominant "eating"
+    # img_00007: lying x1, hidden x2 -> dominant "lying" (ignores hidden when informative exists)
+    # img_00013: no GT rows -> fallback to clip dominant ("eating", 2 vs lying 1 vs standing 1)
+    gt_df = pd.DataFrame(
+        [
+            {"clip_id": "clip_fb", "frame_idx": 0, "frame_stem": "img_00001", "behavior": "eating"},
+            {"clip_id": "clip_fb", "frame_idx": 0, "frame_stem": "img_00001", "behavior": "eating"},
+            {
+                "clip_id": "clip_fb",
+                "frame_idx": 0,
+                "frame_stem": "img_00001",
+                "behavior": "standing",
+            },
+            {"clip_id": "clip_fb", "frame_idx": 6, "frame_stem": "img_00007", "behavior": "hidden"},
+            {"clip_id": "clip_fb", "frame_idx": 6, "frame_stem": "img_00007", "behavior": "hidden"},
+            {"clip_id": "clip_fb", "frame_idx": 6, "frame_stem": "img_00007", "behavior": "lying"},
+        ]
+    )
+
+    dets = track_clip("clip_fb", frames, mode="frame_fallback", clip_gt_df=gt_df)
+    assert len(dets) == 3
+    for det in dets:
+        assert det.track_id == -1
+        assert (det.x1_norm, det.y1_norm, det.x2_norm, det.y2_norm) == (0.0, 0.0, 1.0, 1.0)
+        assert det.conf == 1.0
+        assert det.gt_track_id == -1
+        assert det.match_iou == 1.0
+        assert det.extraction_mode == "frame_fallback"
+
+    assert [d.gt_behavior for d in dets] == ["eating", "lying", "eating"]
+    assert [d.frame_idx for d in dets] == [0, 6, 2]
+
+    # Without any GT -> gt_behavior=None, match_iou=0.0
+    dets_no_gt = track_clip_frame_fallback("clip_fb", frames, clip_gt_df=None)
+    assert len(dets_no_gt) == 3
+    assert all(d.gt_behavior is None and d.match_iou == 0.0 for d in dets_no_gt)
+
+
+def test_render_track_consistency_samples_generates_jpegs_and_guards_test_split(
+    tmp_path: Path,
+) -> None:
+    images_dir = tmp_path / "images" / "val"
+    output_dir = tmp_path / "samples"
+    images_dir.mkdir(parents=True)
+
+    rows: list[dict[str, Any]] = []
+    for clip_id in ("clip_val_1", "clip_val_2"):
+        for idx in range(6):
+            stem = f"img_{idx + 1:05d}"
+            img = _make_rgb_image(width=160, height=120, color=(20 * idx, 100, 180))
+            img.save(images_dir / f"{clip_id}__{stem}.jpg", format="JPEG")
+            rows.append(
+                {
+                    "clip_id": clip_id,
+                    "split": "val",
+                    "frame_idx": idx * 6,
+                    "frame_stem": stem,
+                    "track_id": 1,
+                    "x1_norm": 0.1,
+                    "y1_norm": 0.15,
+                    "x2_norm": 0.45,
+                    "y2_norm": 0.75,
+                }
+            )
+            rows.append(
+                {
+                    "clip_id": clip_id,
+                    "split": "val",
+                    "frame_idx": idx * 6,
+                    "frame_stem": stem,
+                    "track_id": 2,
+                    "x1_norm": 0.55,
+                    "y1_norm": 0.2,
+                    "x2_norm": 0.9,
+                    "y2_norm": 0.85,
+                }
+            )
+
+    tracks_df = pd.DataFrame(rows)
+    generated = render_track_consistency_samples(
+        tracks_df,
+        images_dir,
+        output_dir,
+        max_clips=2,
+        frames_per_clip=4,
+    )
+
+    assert len(generated) == 2
+    assert [p.name for p in generated] == [
+        "clip_val_1_tracking_sample.jpg",
+        "clip_val_2_tracking_sample.jpg",
+    ]
+    for sample_path in generated:
+        assert sample_path.is_file()
+        assert sample_path.stat().st_size > 0
+        with Image.open(sample_path) as sheet:
+            assert sheet.format == "JPEG"
+            # 2x2 grid of 160x120 tiles -> 320x240
+            assert sheet.size == (320, 240)
+
+    # RNF02 guard: reject split == "test"
+    test_tracks = tracks_df.assign(split="test")
+    with pytest.raises(ValueError, match="test|RNF02|split"):
+        render_track_consistency_samples(test_tracks, images_dir, output_dir)
+
+    # Reject split outside allowed_splits
+    train_tracks = tracks_df.assign(split="train")
+    with pytest.raises(ValueError, match="split"):
+        render_track_consistency_samples(train_tracks, images_dir, output_dir)
+
+    # Reject "test" even if passed in allowed_splits
+    with pytest.raises(ValueError, match="test|RNF02"):
+        render_track_consistency_samples(
+            test_tracks,
+            images_dir,
+            output_dir,
+            allowed_splits=("val", "test"),
+        )
