@@ -7,10 +7,10 @@
   - `7193d8d` — `feat: implementa agregação temporal sem dupla contagem e dia simulado test-only` (`app/simulated_day.py`, `tests/test_simulated_day_dashboard.py`)
   - `a5ef3da` — `feat: implementa painel Gradio leve em CPU com aviso RNF06` (`app/dashboard.py`, `app/app.py`, `tests/test_simulated_day_dashboard.py`)
 - **Decisões Arquiteturais:**
-  - [ADR-0003](../adr/0003-splits-versionados-csv-e-api-carregamento-unica.md) — uso estrito dos CSVs versionados de split em `data/splits/`
-  - [ADR-0007](../adr/0007-contrato-checkpoint-cpu-e-predicoes-modulo-a.md) — esquema tabular de predições do Módulo A (`.csv`)
+  - [ADR-0003](../adr/0003-splits-versionados-em-csv-por-conjunto.md) — uso estrito dos CSVs versionados de split em `data/splits/`
+  - [ADR-0007](../adr/0007-contrato-checkpoint-inferencia-cpu-e-predicoes-modulo-a.md) — esquema tabular de predições do Módulo A (`.csv`)
   - [ADR-0009](../adr/0009-mapeamento-canonico-sdsu-para-acao-alinhado-ao-fbsi.md) — reutilização de `score_to_action()` e `ManagementAction` de `models/bunk_action.py`
-  - [ADR-0011](../adr/0011-rastreamento-intra-clipe-com-reset-e-contingencia-frame-fallback.md) / [ADR-0012](../adr/0012-janelamento-temporal-taxonomia-e-f1-macro-modulo-b.md) / [ADR-0013](../adr/0013-contrato-checkpoint-cpu-e-predicoes-modulo-b.md) — grade `5 fps` (`frame_step = 6` em `30 fps`), janelas sobrepostas (`window_size = 25`, `window_stride = 10`), compatibilidade com `bytetrack`, `native` e `frame_fallback` (`track_id = -1`) e esquema `.parquet` do Módulo B
+  - [ADR-0011](../adr/0011-rastreamento-intra-clipe-com-reset-e-contingencia-frame-fallback.md) / [ADR-0012](../adr/0012-janelamento-temporal-taxonomia-e-f1-macro-modulo-b.md) / [ADR-0013](../adr/0013-contrato-checkpoint-cpu-e-predicoes-temporais-modulo-b.md) — grade `5 fps` (`frame_step = 6` em `30 fps`), janelas sobrepostas (`window_size = 25`, `window_stride = 10`), compatibilidade com `bytetrack`, `native` e `frame_fallback` (`track_id = -1`) e esquema `.parquet` do Módulo B
   - [ADR-0014](../adr/0014-agregacao-atividade-alimentar-sem-dupla-contagem-e-motor-alertas-puro.md) — agregação temporal sem dupla contagem (`grazing` como atividade alimentar primária + `drinking`/`ruminating` auxiliares) e motor determinístico de 3 regras em Python puro
   - [ADR-0015](../adr/0015-contrato-pacote-dia-simulado-test-only-e-desacoplamento-issue-11.md) — contrato versionado (`schema_version = "1.0"`) de dia simulado *test-only* (`demo_test_metadata` vs. `frozen_test_predictions`), runtime CPU sem PyTorch e banner permanente `RNF06`
 - **Isolamento do conjunto de teste (`RNF02`):** **100% preservado**. Nenhum checkpoint `.pt` dos Módulos A ou B foi executado sobre o split `test` nesta issue. Os metadados estruturais de `data/splits/fbsi_test.csv` (`227` linhas) e `data/splits/cvb_test.csv` (`76` linhas) alimentam o modo pré-avaliação (`data_origin = "demo_test_metadata"`), e `validate_test_only_ids()` bloqueia com `ValueError` qualquer `name_id` ou `clip_id` proveniente de `train`, `val` ou desconhecido.
@@ -131,7 +131,7 @@ Todas as verificações abaixo foram executadas localmente em ambiente Windows +
 | Verificação | Comando | Resultado Observado |
 | --- | --- | --- |
 | Linter (`ruff`) | `ruff check .` | `All checks passed!` (código de saída `0`) |
-| Formatação (`ruff`) | `ruff format --check .` | `69 files already formatted` (código de saída `0`) |
-| Testes da Issue #12 | `py -3.11 -m pytest tests/test_alerts.py tests/test_simulated_day_dashboard.py -q` | `75 passed in 21.29s` |
-| Suíte completa do repositório | `py -3.11 -m pytest -v` | `624 passed in 118.00s (0:01:58)` (código de saída `0`, `0` falhas, `0` skips) |
+| Formatação (`ruff`) | `ruff format --check .` | `70 files already formatted` (código de saída `0`) |
+| Testes da Issue #12 | `py -3.11 -m pytest tests/test_alerts.py tests/test_simulated_day_dashboard.py -q` | `77 passed in 17.30s` |
+| Suíte completa do repositório | `py -3.11 -m pytest -v` | `626 passed in 58.87s` (código de saída `0`, `0` falhas, `0` skips) |
 | Smoke test do painel Gradio em CPU | `py -3.11 -m app.dashboard --check-only` | Execução concluída com código de saída `0` (`CHECK_ONLY_EXIT=0`) |

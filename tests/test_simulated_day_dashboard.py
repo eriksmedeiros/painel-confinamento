@@ -375,6 +375,59 @@ def test_frozen_loader_rejects_train_val_leakage_and_partial_bundle(tmp_path: Pa
         )
 
 
+def test_build_simulated_day_validates_module_b_schema_and_emptiness() -> None:
+    """build_simulated_day valida DataFrame não vazio e esquema ADR-0013 antes dos IDs."""
+    fbsi_test = load_fbsi_test_split(SPLITS_DIR)
+    cvb_test = load_cvb_test_split(SPLITS_DIR)
+    sample_row = fbsi_test.iloc[0]
+    score = float(sample_row["score"])
+    valid_a_df = pd.DataFrame(
+        [
+            {
+                "name_id": str(sample_row["name_id"]),
+                "farm": int(sample_row["farm"]),
+                "true_score": score,
+                "pred_score": score,
+                "confidence": 0.90,
+                **{
+                    f"prob_{s:.1f}": (0.90 if s == score else 0.02)
+                    for s in (0.0, 0.5, 1.0, 2.0, 3.0, 4.0)
+                },
+            }
+        ]
+    )
+    valid_b_row = _make_prob_row(
+        clip_id=str(cvb_test.iloc[0]["clip_id"]),
+        track_id=1,
+        window_idx=0,
+        start_frame_idx=0,
+        end_frame_idx=24,
+        probs={"grazing": 1.0},
+    )
+    missing_clip_df = pd.DataFrame([valid_b_row]).drop(columns=["clip_id"])
+
+    with pytest.raises(ValueError, match="ADR-0013"):
+        build_simulated_day(
+            splits_dir=SPLITS_DIR,
+            module_a_df=valid_a_df,
+            module_b_df=missing_clip_df,
+        )
+
+    with pytest.raises(ValueError, match="ADR-0013"):
+        build_simulated_day(
+            splits_dir=SPLITS_DIR,
+            module_a_df=valid_a_df,
+            module_b_df=pd.DataFrame(),
+        )
+
+    with pytest.raises(ValueError, match="ADR-0013"):
+        build_simulated_day(
+            splits_dir=SPLITS_DIR,
+            module_a_df=valid_a_df,
+            module_b_df={"clip_id": [str(cvb_test.iloc[0]["clip_id"])]},  # type: ignore[arg-type]
+        )
+
+
 # ---------------------------------------------------------------------------
 # 4. Reprodutibilidade e montagem determinística do dia simulado
 # ---------------------------------------------------------------------------
@@ -803,3 +856,21 @@ def test_dashboard_cli_check_only_smoke(tmp_path: Path, monkeypatch: pytest.Monk
         ]
     )
     assert exit_code == 0
+
+
+def test_app_entrypoint_imports_cleanly_from_app_subdir_cwd() -> None:
+    """Importar app.app com cwd=app/ constrói demo sem FileNotFoundError."""
+    code = (
+        f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); "
+        "import gradio as gr; "
+        "import app.app; "
+        "assert isinstance(app.app.demo, gr.Blocks)"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(REPO_ROOT / "app"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Falha ao importar app.app com cwd=app/:\n{proc.stderr}"

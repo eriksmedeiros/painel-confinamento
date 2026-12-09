@@ -11,7 +11,10 @@ if str(_REPO_ROOT) not in sys.path:
 
 from app.dashboard import build_dashboard  # noqa: E402
 
-demo = build_dashboard()
+demo = build_dashboard(
+    splits_dir=_REPO_ROOT / "data" / "splits",
+    bundle_dir=_REPO_ROOT / "outputs" / "panel_test_bundle",
+)
 
 if __name__ == "__main__":
     demo.launch()

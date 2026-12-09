@@ -25,9 +25,10 @@ from app.alerts import (
 )
 from models.bunk_action import ACTION_ORDER, ManagementAction, score_to_action
 
+_REPO_ROOT: Path = Path(__file__).resolve().parent.parent
 SCHEMA_VERSION: str = "1.0"
-DEFAULT_SPLITS_DIR: Path = Path("data/splits")
-DEFAULT_BUNDLE_DIR: Path = Path("outputs/panel_test_bundle")
+DEFAULT_SPLITS_DIR: Path = _REPO_ROOT / "data" / "splits"
+DEFAULT_BUNDLE_DIR: Path = _REPO_ROOT / "outputs" / "panel_test_bundle"
 DEFAULT_MODULE_A_FILENAME: str = "test_predictions_module_a.csv"
 DEFAULT_MODULE_B_FILENAME: str = "test_predictions_module_b.parquet"
 ENV_MODULE_A_TEST_CSV: str = "PAINEL_MODULE_A_TEST_CSV"
@@ -388,6 +389,22 @@ def validate_test_only_ids(
 # ---------------------------------------------------------------------------
 
 
+def _validate_module_b_df(
+    predictions_df: pd.DataFrame,
+    *,
+    source_label: str = "predictions_df",
+) -> None:
+    if not isinstance(predictions_df, pd.DataFrame) or predictions_df.empty:
+        raise ValueError(f"{source_label} deve ser um DataFrame não vazio conforme ADR-0013.")
+
+    missing_cols = sorted(set(MODULE_B_REQUIRED_COLUMNS) - set(predictions_df.columns))
+    if missing_cols:
+        raise ValueError(
+            f"Colunas obrigatórias ausentes em {source_label} (ADR-0013): "
+            + ", ".join(missing_cols)
+        )
+
+
 def aggregate_clip_behavior_minutes(
     predictions_df: pd.DataFrame,
     *,
@@ -397,14 +414,7 @@ def aggregate_clip_behavior_minutes(
     if isinstance(frame_step, bool) or not isinstance(frame_step, int) or frame_step < 1:
         raise ValueError(f"frame_step deve ser inteiro >= 1; recebido {frame_step!r}.")
 
-    if not isinstance(predictions_df, pd.DataFrame) or predictions_df.empty:
-        raise ValueError("predictions_df deve ser um DataFrame não vazio conforme ADR-0013.")
-
-    missing_cols = sorted(set(MODULE_B_REQUIRED_COLUMNS) - set(predictions_df.columns))
-    if missing_cols:
-        raise ValueError(
-            "Colunas obrigatórias ausentes em predictions_df (ADR-0013): " + ", ".join(missing_cols)
-        )
+    _validate_module_b_df(predictions_df, source_label="predictions_df")
 
     prob_matrix = predictions_df.loc[:, list(MODULE_B_PROB_COLUMNS)].to_numpy(dtype=np.float64)
     if not np.all(np.isfinite(prob_matrix)):
@@ -688,6 +698,7 @@ def build_simulated_day(
     if module_a_df is not None and module_b_df is not None:
         data_origin: DataOrigin = "frozen_test_predictions"
         validated_a = _validate_module_a_df(module_a_df)
+        _validate_module_b_df(module_b_df, source_label="module_b_df")
         validate_test_only_ids(
             validated_a["name_id"].tolist(),
             module_b_df["clip_id"].astype(str).tolist(),
