@@ -554,3 +554,252 @@ def test_frozen_bundle_default_dir_discovery_and_sparse_fallback(
     (bundle_dir / "test_predictions_module_b.parquet").unlink()
     with pytest.raises(ValueError, match="Pacote parcial"):
         load_simulated_day(splits_dir=SPLITS_DIR, bundle_dir=bundle_dir, seed=42)
+
+
+# ---------------------------------------------------------------------------
+# 5. Parte B: Painel Gradio leve em CPU e aviso obrigatório RNF06
+# ---------------------------------------------------------------------------
+
+
+def test_rnf06_notice_constant_and_banner_both_origins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SIMULATION_AND_DOMAIN_NOTICE e format_notice_banner declaram simulação, domínios e origem."""
+    from app.dashboard import SIMULATION_AND_DOMAIN_NOTICE, format_notice_banner
+
+    notice_lower = SIMULATION_AND_DOMAIN_NOTICE.lower()
+    assert "simulado" in notice_lower
+    assert "teste" in notice_lower or "test" in notice_lower
+    assert "15 s" in notice_lower or "15s" in notice_lower
+    assert "min/h" in notice_lower
+    assert "brasil" in notice_lower
+    assert "confinamento" in notice_lower
+    assert "fbsi" in notice_lower
+    assert "austrália" in notice_lower or "australia" in notice_lower
+    assert "pastejo" in notice_lower or "pasto" in notice_lower
+    assert "cvb" in notice_lower
+
+    monkeypatch.delenv(ENV_MODULE_A_TEST_CSV, raising=False)
+    monkeypatch.delenv(ENV_MODULE_B_TEST_PARQUET, raising=False)
+    demo_day = load_simulated_day(
+        splits_dir=SPLITS_DIR,
+        bundle_dir=tmp_path / "absent_bundle",
+        seed=DEFAULT_SEED,
+    )
+    demo_banner = format_notice_banner(demo_day)
+    assert SIMULATION_AND_DOMAIN_NOTICE in demo_banner
+    assert "demo_test_metadata" in demo_banner
+    assert SCHEMA_VERSION in demo_banner
+
+    fbsi_test = load_fbsi_test_split(SPLITS_DIR)
+    cvb_test = load_cvb_test_split(SPLITS_DIR)
+    module_a_csv, module_b_parquet = _create_synthetic_frozen_bundle(
+        tmp_path, fbsi_test_df=fbsi_test, cvb_test_df=cvb_test
+    )
+    frozen_day = load_simulated_day(
+        module_a_csv=module_a_csv,
+        module_b_parquet=module_b_parquet,
+        splits_dir=SPLITS_DIR,
+        seed=DEFAULT_SEED,
+    )
+    frozen_banner = format_notice_banner(frozen_day)
+    assert SIMULATION_AND_DOMAIN_NOTICE in frozen_banner
+    assert "frozen_test_predictions" in frozen_banner
+    assert SCHEMA_VERSION in frozen_banner
+
+
+def test_pure_formatters_overview_bunk_hourly_chart_and_alerts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Formatadores puros do painel produzem tabelas, gráficos e alertas consistentes."""
+    from app.dashboard import (
+        format_bunk_readings_table,
+        format_hourly_activity_table,
+        format_hourly_chart_dataframe,
+        format_lot_alerts_markdown,
+        format_lot_summary_markdown,
+        format_lots_overview_table,
+        render_lot_detail,
+    )
+
+    monkeypatch.delenv(ENV_MODULE_A_TEST_CSV, raising=False)
+    monkeypatch.delenv(ENV_MODULE_B_TEST_PARQUET, raising=False)
+    demo_day = load_simulated_day(
+        splits_dir=SPLITS_DIR,
+        bundle_dir=tmp_path / "absent_bundle",
+        seed=DEFAULT_SEED,
+    )
+
+    overview_df = format_lots_overview_table(demo_day)
+    assert isinstance(overview_df, pd.DataFrame)
+    assert len(overview_df) == 4
+    assert list(overview_df["Lote"]) == [lot.lot_id for lot in demo_day.lots]
+    assert int(overview_df.loc[0, "Total de Alertas"]) == 0
+    assert overview_df.loc[1, "Maior Severidade"] == "ALTA"
+
+    # Lote sem alerta vs lote com alerta ALTA
+    lot1, lot2 = demo_day.lots[0], demo_day.lots[1]
+    lot1_alerts_md = format_lot_alerts_markdown(lot1)
+    assert "nenhum alerta ativo" in lot1_alerts_md.lower()
+
+    lot2_alerts_md = format_lot_alerts_markdown(lot2)
+    assert "ALTA" in lot2_alerts_md
+    assert AlertRuleId.HIGH_LEFTOVER_LOW_FEEDING.value in lot2_alerts_md
+    assert lot2.alerts[0].title in lot2_alerts_md
+    assert lot2.alerts[0].recommendation in lot2_alerts_md
+
+    lot1_summary_md = format_lot_summary_markdown(lot1)
+    assert lot1.lot_id in lot1_summary_md
+    assert str(lot1.predominant_action) in lot1_summary_md
+
+    bunk_df = format_bunk_readings_table(lot1)
+    assert len(bunk_df) == 3
+    assert all(val == "—" for val in bunk_df["Confiança"])
+
+    hourly_df = format_hourly_activity_table(lot1)
+    assert len(hourly_df) == 8
+    assert list(hourly_df["Hora"]) == [h.hour_label for h in lot1.hourly_activities]
+    assert all(bool(val) for val in hourly_df["Clipes CVB"])
+
+    chart_df = format_hourly_chart_dataframe(lot1)
+    assert len(chart_df) == 8
+    assert list(chart_df.columns) == ["hora", "atividade_alimentar_min_h"]
+
+    # render_lot_detail para todos os lotes e erro para lote inexistente
+    for lot in demo_day.lots:
+        summary_md, alerts_md, b_df, c_df, h_df = render_lot_detail(demo_day, lot.lot_id)
+        assert lot.lot_id in summary_md
+        assert isinstance(alerts_md, str)
+        assert len(b_df) == 3
+        assert len(c_df) == 8
+        assert len(h_df) == 8
+        if lot.alerts:
+            assert lot.alerts[0].rule_id.value in alerts_md
+        else:
+            assert "nenhum alerta ativo" in alerts_md.lower()
+
+    with pytest.raises(ValueError, match="Lote"):
+        render_lot_detail(demo_day, "Lote 99")
+
+    # Confiança formatada quando data_origin == frozen_test_predictions
+    fbsi_test = load_fbsi_test_split(SPLITS_DIR)
+    cvb_test = load_cvb_test_split(SPLITS_DIR)
+    module_a_csv, module_b_parquet = _create_synthetic_frozen_bundle(
+        tmp_path, fbsi_test_df=fbsi_test, cvb_test_df=cvb_test
+    )
+    frozen_day = load_simulated_day(
+        module_a_csv=module_a_csv,
+        module_b_parquet=module_b_parquet,
+        splits_dir=SPLITS_DIR,
+        seed=DEFAULT_SEED,
+    )
+    frozen_bunk_df = format_bunk_readings_table(frozen_day.lots[0])
+    assert all(val == "0.90" for val in frozen_bunk_df["Confiança"])
+
+
+def test_build_dashboard_cpu_smoke_demo_and_frozen_zero_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build_dashboard constrói gr.Blocks em CPU sem warnings e com aviso RNF06 e 4 lotes."""
+    import warnings
+
+    import gradio as gr
+
+    from app.dashboard import SIMULATION_AND_DOMAIN_NOTICE, build_dashboard
+
+    monkeypatch.delenv(ENV_MODULE_A_TEST_CSV, raising=False)
+    monkeypatch.delenv(ENV_MODULE_B_TEST_PARQUET, raising=False)
+
+    demo_day = load_simulated_day(
+        splits_dir=SPLITS_DIR,
+        bundle_dir=tmp_path / "absent_bundle",
+        seed=DEFAULT_SEED,
+    )
+    fbsi_test = load_fbsi_test_split(SPLITS_DIR)
+    cvb_test = load_cvb_test_split(SPLITS_DIR)
+    module_a_csv, module_b_parquet = _create_synthetic_frozen_bundle(
+        tmp_path, fbsi_test_df=fbsi_test, cvb_test_df=cvb_test
+    )
+    frozen_day = load_simulated_day(
+        module_a_csv=module_a_csv,
+        module_b_parquet=module_b_parquet,
+        splits_dir=SPLITS_DIR,
+        seed=DEFAULT_SEED,
+    )
+
+    for day, expected_origin in (
+        (demo_day, "demo_test_metadata"),
+        (frozen_day, "frozen_test_predictions"),
+    ):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            blocks = build_dashboard(day)
+
+        gradio_warnings = [
+            w
+            for w in caught
+            if "gradio" in str(w.filename).lower() or "gradio" in str(w.message).lower()
+        ]
+        assert gradio_warnings == [], f"Warnings do Gradio encontrados: {gradio_warnings}"
+        assert isinstance(blocks, gr.Blocks)
+
+        components = list(blocks.blocks.values())
+        markdown_values = [
+            str(comp.value) for comp in components if isinstance(comp, gr.Markdown) and comp.value
+        ]
+        assert any(
+            SIMULATION_AND_DOMAIN_NOTICE in text and expected_origin in text
+            for text in markdown_values
+        ), f"Aviso RNF06 com origem {expected_origin} não encontrado nos componentes Markdown."
+
+        dropdowns = [comp for comp in components if isinstance(comp, gr.Dropdown)]
+        assert len(dropdowns) == 1
+        choice_values = [c[1] if isinstance(c, tuple) else c for c in dropdowns[0].choices]
+        assert choice_values == [lot.lot_id for lot in day.lots]
+
+        bar_plots = [comp for comp in components if isinstance(comp, gr.BarPlot)]
+        assert len(bar_plots) == 1
+
+
+def test_dashboard_and_app_import_isolation_no_heavy_dependencies() -> None:
+    """Importar app.dashboard e app.app não carrega torch/timm/ultralytics/matplotlib/plotly."""
+    code = (
+        "import json, sys; "
+        "import gradio as gr; "
+        "import app.dashboard; "
+        "import app.app; "
+        "assert isinstance(app.app.demo, gr.Blocks); "
+        "heavy = ('torch', 'timm', 'ultralytics', 'matplotlib', 'plotly'); "
+        "loaded = [m for m in heavy if m in sys.modules]; "
+        "print(json.dumps(loaded))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    loaded = json.loads(proc.stdout.strip())
+    assert loaded == [], f"Dependências pesadas carregadas indevidamente: {loaded}"
+
+
+def test_dashboard_cli_check_only_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CLI de app.dashboard suporta --check-only retornando 0 sem subir servidor."""
+    from app.dashboard import main
+
+    monkeypatch.delenv(ENV_MODULE_A_TEST_CSV, raising=False)
+    monkeypatch.delenv(ENV_MODULE_B_TEST_PARQUET, raising=False)
+
+    exit_code = main(
+        [
+            "--check-only",
+            "--splits-dir",
+            str(SPLITS_DIR),
+            "--bundle-dir",
+            str(tmp_path / "absent_bundle"),
+            "--seed",
+            str(DEFAULT_SEED),
+        ]
+    )
+    assert exit_code == 0
