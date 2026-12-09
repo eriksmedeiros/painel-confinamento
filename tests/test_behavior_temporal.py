@@ -670,3 +670,244 @@ class TestDatasetAndClassWeights:
 
         with pytest.raises(ValueError, match="vazi|empty"):
             compute_behavior_class_weights([], mode="sqrt_inv")
+
+
+class TestTemporalBehaviorModels:
+    @pytest.mark.parametrize("arch", ["gru", "lstm", "transformer"])
+    def test_build_forward_shape_finitude_and_param_budget(self, arch: str) -> None:
+        from models.behavior_temporal import (
+            VALID_TEMPORAL_ARCHS,
+            build_temporal_model,
+            count_trainable_parameters,
+        )
+
+        assert arch in VALID_TEMPORAL_ARCHS
+        torch.manual_seed(42)
+        model = build_temporal_model(arch, input_dim=521)
+        model.eval()
+
+        n_params = count_trainable_parameters(model)
+        assert 500_000 <= n_params <= 1_600_000
+
+        x = torch.randn(4, DEFAULT_WINDOW_SIZE, 521, dtype=torch.float32)
+        valid_mask = torch.zeros((4, DEFAULT_WINDOW_SIZE), dtype=torch.bool)
+        valid_mask[0, :25] = True
+        valid_mask[1, :15] = True
+        valid_mask[2, :5] = True
+        valid_mask[3, :1] = True
+
+        with torch.no_grad():
+            logits = model(x, valid_mask)
+
+        assert logits.shape == (4, NUM_BEHAVIOR_CLASSES)
+        assert logits.dtype == torch.float32
+        assert torch.isfinite(logits).all()
+
+    def test_build_temporal_model_rejects_invalid_arch(self) -> None:
+        from models.behavior_temporal import build_temporal_model
+
+        with pytest.raises(ValueError, match="(?i)arch|arquitetura"):
+            build_temporal_model("cnn", input_dim=521)
+
+    @pytest.mark.parametrize("arch", ["gru", "lstm", "transformer"])
+    def test_strict_padding_invariance(self, arch: str) -> None:
+        from models.behavior_temporal import build_temporal_model
+
+        torch.manual_seed(7)
+        model = build_temporal_model(
+            arch,
+            input_dim=32,
+            d_model=32,
+            num_layers=2,
+            dropout=0.1,
+            **(
+                {"hidden_size": 16}
+                if arch in ("gru", "lstm")
+                else {"nhead": 4, "dim_feedforward": 64}
+            ),
+        )
+        model.eval()
+
+        x_base = torch.randn(3, 12, 32, dtype=torch.float32)
+        valid_mask = torch.zeros((3, 12), dtype=torch.bool)
+        valid_mask[0, :12] = True
+        valid_mask[1, :7] = True
+        valid_mask[2, :3] = True
+
+        x_zero_pad = x_base.clone()
+        x_zero_pad[~valid_mask] = 0.0
+
+        x_extreme_pad = x_base.clone()
+        x_extreme_pad[1, 7:] = 1e4
+        x_extreme_pad[2, 3:8] = -1e4
+        x_extreme_pad[2, 8:] = float("nan")
+
+        with torch.no_grad():
+            logits_zero = model(x_zero_pad, valid_mask)
+            logits_extreme = model(x_extreme_pad, valid_mask)
+
+        assert torch.isfinite(logits_zero).all()
+        assert torch.isfinite(logits_extreme).all()
+        assert torch.allclose(logits_zero, logits_extreme, atol=1e-5)
+
+    @pytest.mark.parametrize("arch", ["gru", "lstm", "transformer"])
+    def test_rejects_all_false_valid_mask_and_invalid_shapes(self, arch: str) -> None:
+        from models.behavior_temporal import build_temporal_model
+
+        model = build_temporal_model(
+            arch,
+            input_dim=16,
+            d_model=16,
+            num_layers=1,
+            **(
+                {"hidden_size": 8}
+                if arch in ("gru", "lstm")
+                else {"nhead": 4, "dim_feedforward": 32}
+            ),
+        )
+        model.eval()
+
+        x = torch.randn(2, 8, 16, dtype=torch.float32)
+        bad_mask = torch.zeros((2, 8), dtype=torch.bool)
+        bad_mask[0, :4] = True
+        # Amostra 1 tem zero frames válidos
+
+        with pytest.raises(ValueError, match="(?i)valid_mask|v[aá]lid"):
+            model(x, bad_mask)
+
+        with pytest.raises(ValueError):
+            model(x, torch.ones((2, 6), dtype=torch.bool))
+
+    def test_predict_temporal_batch_contract(self) -> None:
+        from models.behavior_temporal import build_temporal_model, predict_temporal_batch
+
+        torch.manual_seed(123)
+        model = build_temporal_model("gru", input_dim=16, d_model=16, hidden_size=8, num_layers=1)
+        model.train()  # garante que predict_temporal_batch usa eval() e restaura estado
+
+        x = torch.randn(3, 6, 16, dtype=torch.float32)
+        valid_mask = torch.ones((3, 6), dtype=torch.bool)
+        valid_mask[2, 4:] = False
+
+        out = predict_temporal_batch(model, x, valid_mask, class_names=CANONICAL_BEHAVIORS)
+        assert model.training is True
+
+        assert out["logits"].shape == (3, NUM_BEHAVIOR_CLASSES)
+        assert out["probs"].shape == (3, NUM_BEHAVIOR_CLASSES)
+        assert out["pred_indices"].shape == (3,)
+        assert out["confidences"].shape == (3,)
+        assert len(out["pred_behaviors"]) == 3
+
+        assert torch.allclose(out["probs"].sum(dim=-1), torch.ones(3), atol=1e-5)
+        assert torch.all((out["confidences"] >= 0.0) & (out["confidences"] <= 1.0))
+        for idx, beh in zip(out["pred_indices"].tolist(), out["pred_behaviors"], strict=True):
+            assert beh == CANONICAL_BEHAVIORS[idx]
+
+    @pytest.mark.parametrize("arch", ["gru", "lstm", "transformer"])
+    def test_cpu_checkpoint_roundtrip_all_architectures(self, tmp_path: Path, arch: str) -> None:
+        from models.behavior_temporal import (
+            CHECKPOINT_SCHEMA_VERSION,
+            build_temporal_model,
+            load_temporal_checkpoint,
+            save_temporal_checkpoint,
+        )
+
+        torch.manual_seed(99)
+        extra_kwargs: dict[str, Any] = (
+            {
+                "d_model": 32,
+                "hidden_size": 16,
+                "num_layers": 2,
+                "dropout": 0.15,
+                "bidirectional": True,
+            }
+            if arch in ("gru", "lstm")
+            else {
+                "d_model": 32,
+                "nhead": 4,
+                "dim_feedforward": 64,
+                "num_layers": 2,
+                "dropout": 0.15,
+            }
+        )
+        model = build_temporal_model(arch, input_dim=25, **extra_kwargs)
+        model.eval()
+
+        x = torch.randn(2, 10, 25, dtype=torch.float32)
+        valid_mask = torch.ones((2, 10), dtype=torch.bool)
+        valid_mask[1, 6:] = False
+
+        with torch.no_grad():
+            expected_logits = model(x, valid_mask)
+
+        ckpt_path = tmp_path / "nested" / f"{arch}_best.pt"
+        kin_mean = [0.1 * i for i in range(len(KINEMATICS_COLUMNS))]
+        kin_std = [1.0 + 0.05 * i for i in range(len(KINEMATICS_COLUMNS))]
+        val_metrics = {"f1_macro": 0.72, "accuracy": 0.81}
+
+        saved_path = save_temporal_checkpoint(
+            ckpt_path,
+            model,
+            feature_dim=16,
+            use_kinematics=True,
+            kinematics_cols=KINEMATICS_COLUMNS,
+            kinematics_mean=kin_mean,
+            kinematics_std=kin_std,
+            window_size=DEFAULT_WINDOW_SIZE,
+            window_stride=DEFAULT_WINDOW_STRIDE,
+            min_valid_frames=DEFAULT_MIN_VALID_FRAMES,
+            fps=DEFAULT_FPS,
+            class_names=CANONICAL_BEHAVIORS,
+            extraction_mode="bytetrack",
+            seed=42,
+            best_epoch=7,
+            val_metrics=val_metrics,
+        )
+        assert saved_path == ckpt_path
+        assert ckpt_path.is_file()
+
+        loaded_model, metadata = load_temporal_checkpoint(ckpt_path, device="cpu")
+        assert loaded_model.training is False
+
+        required_metadata_keys = {
+            "schema_version",
+            "arch",
+            "input_dim",
+            "feature_dim",
+            "use_kinematics",
+            "kinematics_cols",
+            "kinematics_mean",
+            "kinematics_std",
+            "window_size",
+            "window_stride",
+            "min_valid_frames",
+            "fps",
+            "class_names",
+            "model_kwargs",
+            "extraction_mode",
+            "seed",
+            "best_epoch",
+            "val_metrics",
+        }
+        assert required_metadata_keys.issubset(metadata.keys())
+        assert metadata["schema_version"] == CHECKPOINT_SCHEMA_VERSION
+        assert metadata["arch"] == arch
+        assert metadata["input_dim"] == 25
+        assert metadata["feature_dim"] == 16
+        assert metadata["use_kinematics"] is True
+        assert tuple(metadata["kinematics_cols"]) == KINEMATICS_COLUMNS
+        assert metadata["kinematics_mean"] == pytest.approx(kin_mean)
+        assert metadata["kinematics_std"] == pytest.approx(kin_std)
+        assert metadata["window_size"] == DEFAULT_WINDOW_SIZE
+        assert metadata["window_stride"] == DEFAULT_WINDOW_STRIDE
+        assert metadata["min_valid_frames"] == DEFAULT_MIN_VALID_FRAMES
+        assert metadata["fps"] == DEFAULT_FPS
+        assert tuple(metadata["class_names"]) == CANONICAL_BEHAVIORS
+        assert metadata["extraction_mode"] == "bytetrack"
+        assert metadata["seed"] == 42
+        assert metadata["best_epoch"] == 7
+        assert metadata["val_metrics"] == val_metrics
+
+        with torch.no_grad():
+            reloaded_logits = loaded_model(x, valid_mask)
+        assert torch.allclose(expected_logits, reloaded_logits, atol=1e-5)
