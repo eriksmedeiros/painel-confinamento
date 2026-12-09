@@ -911,3 +911,356 @@ class TestTemporalBehaviorModels:
         with torch.no_grad():
             reloaded_logits = loaded_model(x, valid_mask)
         assert torch.allclose(expected_logits, reloaded_logits, atol=1e-5)
+
+
+def _write_synthetic_train_val_artifacts(
+    tmp_path: Path,
+    *,
+    feature_dim: int = 16,
+    overlap_clip_id: str | None = None,
+) -> tuple[Path, Path]:
+    """Cria artefatos sintéticos completos de `train` e `val` (sem `running` em `val`)."""
+    splits_dir = tmp_path / "splits"
+    features_dir = tmp_path / "features"
+    splits_dir.mkdir(parents=True, exist_ok=True)
+    features_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(1234)
+    train_behaviors = ["grazing", "walking", "resting-lying", "ruminating-standing", "running"]
+    val_behaviors = ["grazing", "walking", "resting-lying", "ruminating-standing"]
+
+    for split, behaviors in (("train", train_behaviors), ("val", val_behaviors)):
+        rows: list[dict[str, Any]] = []
+        clip_ids: list[str] = []
+        row_idx = 0
+        for b_idx, behavior in enumerate(behaviors):
+            clip_id = (
+                overlap_clip_id
+                if (overlap_clip_id is not None and b_idx == 0)
+                else f"{split}_clip_{b_idx:02d}"
+            )
+            clip_ids.append(clip_id)
+            for frame_pos in range(9):
+                rows.append(
+                    {
+                        "clip_id": clip_id,
+                        "split": split,
+                        "frame_idx": frame_pos * 6,
+                        "frame_stem": f"frame_{frame_pos * 6:06d}",
+                        "track_id": 1,
+                        "cx": 0.2 + 0.05 * b_idx + 0.01 * frame_pos,
+                        "cy": 0.3 + 0.02 * b_idx,
+                        "w": 0.2,
+                        "h": 0.3,
+                        "conf": 0.9,
+                        "feature_row_idx": row_idx,
+                        "gt_behavior": behavior,
+                        "extraction_mode": "bytetrack",
+                    }
+                )
+                row_idx += 1
+
+        tracks_df = _make_tracks_df(rows)
+        features = rng.normal(loc=0.0, scale=0.5, size=(len(tracks_df), feature_dim)).astype(
+            np.float16
+        )
+        np.save(features_dir / f"{split}_features.npy", features)
+        tracks_df.to_parquet(features_dir / f"{split}_tracks.parquet", index=False)
+
+        split_csv_df = pd.DataFrame(
+            [
+                {
+                    "clip_id": cid,
+                    "beh_code": "beh1",
+                    "dominant_behavior": "grazing",
+                    "num_frames": 9,
+                    "recording_prefix": f"rec_{split}",
+                    "split": split,
+                }
+                for cid in sorted(set(clip_ids))
+            ]
+        )
+        split_csv_df.to_csv(splits_dir / f"cvb_{split}.csv", index=False)
+
+    manifest = {
+        "schema_version": "1.0",
+        "extraction_mode": "bytetrack",
+        "feature_dim": feature_dim,
+        "feature_dtype": "float16",
+    }
+    (features_dir / "extraction_manifest.json").write_text(
+        json.dumps(manifest, indent=2),
+        encoding="utf-8",
+    )
+    return features_dir, splits_dir
+
+
+class TestBehaviorMetrics:
+    def test_compute_behavior_metrics_excludes_zero_support_class_from_primary_f1_macro(
+        self,
+    ) -> None:
+        from train.train_behavior_temporal import compute_behavior_metrics
+
+        # 9 classes presentes com predição perfeita, exceto "running" (support=0)
+        present_indices = [
+            behavior_to_index(beh) for beh in CANONICAL_BEHAVIORS if beh != "running"
+        ]
+        y_true = np.array(present_indices, dtype=np.int64)
+        y_pred = np.array(present_indices, dtype=np.int64)
+
+        metrics = compute_behavior_metrics(y_true, y_pred, class_names=CANONICAL_BEHAVIORS)
+
+        assert metrics["support_per_class"]["running"] == 0
+        assert metrics["f1_per_class"]["running"] == 0.0
+        assert metrics["num_present_classes"] == 9
+        assert metrics["zero_support_classes"] == ["running"]
+        assert "running" not in metrics["present_classes"]
+        assert len(metrics["present_classes"]) == 9
+
+        # F1-macro primário: média apenas sobre classes presentes (9/9 = 1.0)
+        assert metrics["f1_macro"] == pytest.approx(1.0, abs=1e-6)
+        assert metrics["f1_macro_present"] == pytest.approx(1.0, abs=1e-6)
+        # F1-macro sobre todas as 10 classes inclui running=0.0 -> 0.9
+        assert metrics["f1_macro_all_classes"] == pytest.approx(0.9, abs=1e-6)
+        assert metrics["accuracy"] == pytest.approx(1.0, abs=1e-6)
+        assert metrics["f1_weighted"] == pytest.approx(1.0, abs=1e-6)
+
+        cm = np.asarray(metrics["confusion_matrix"])
+        assert cm.shape == (NUM_BEHAVIOR_CLASSES, NUM_BEHAVIOR_CLASSES)
+        assert int(cm.sum()) == len(y_true)
+
+    def test_compute_behavior_metrics_rejects_empty_and_mismatched_inputs(self) -> None:
+        from train.train_behavior_temporal import compute_behavior_metrics
+
+        with pytest.raises(ValueError):
+            compute_behavior_metrics([], [])
+        with pytest.raises(ValueError):
+            compute_behavior_metrics([0, 1], [0])
+
+
+class TestTrainSplitGuardAndLeakage:
+    def test_ensure_no_test_split_blocks_test_and_invalid_splits(self) -> None:
+        from train.train_behavior_temporal import _ensure_no_test_split
+
+        _ensure_no_test_split("train", "val")
+
+        for train_s, val_s in (
+            ("train", "test"),
+            ("test", "val"),
+            ("test", "test"),
+            ("val", "val"),
+            ("train", "train"),
+            ("other", "val"),
+        ):
+            with pytest.raises(ValueError, match="(?i)test|split|rnf02"):
+                _ensure_no_test_split(train_s, val_s)
+
+    def test_train_and_compare_reject_test_split_before_touching_files_or_mlflow(
+        self, tmp_path: Path
+    ) -> None:
+        from train.train_behavior_temporal import (
+            compare_temporal_models,
+            train_temporal_model,
+        )
+
+        missing_features = tmp_path / "does_not_exist"
+        mlruns_dir = tmp_path / "mlruns"
+
+        with pytest.raises(ValueError, match="(?i)test|split|rnf02"):
+            train_temporal_model(
+                features_dir=missing_features,
+                train_split="train",
+                val_split="test",
+                log_mlflow=True,
+                tracking_uri=mlruns_dir.resolve().as_uri(),
+            )
+        assert not mlruns_dir.exists()
+
+        with pytest.raises(ValueError, match="(?i)test|split|rnf02"):
+            compare_temporal_models(
+                features_dir=missing_features,
+                train_split="test",
+                val_split="val",
+                log_mlflow=True,
+                tracking_uri=mlruns_dir.resolve().as_uri(),
+            )
+        assert not mlruns_dir.exists()
+
+    def test_clip_id_overlap_between_train_and_val_raises_value_error(self, tmp_path: Path) -> None:
+        from train.train_behavior_temporal import train_temporal_model
+
+        features_dir, splits_dir = _write_synthetic_train_val_artifacts(
+            tmp_path,
+            feature_dim=16,
+            overlap_clip_id="shared_leak_clip",
+        )
+        with pytest.raises(ValueError, match="(?i)clip_id|overlap|interse|vazamento"):
+            train_temporal_model(
+                features_dir=features_dir,
+                splits_dir=splits_dir,
+                checkpoints_dir=tmp_path / "checkpoints",
+                outputs_dir=tmp_path / "outputs",
+                window_size=6,
+                window_stride=3,
+                min_valid_frames=3,
+                epochs=1,
+            )
+
+
+class TestTemporalTrainingComparisonAndMLflow:
+    def test_compare_temporal_models_end_to_end_with_mlflow(self, tmp_path: Path) -> None:
+        from models.behavior_temporal import load_temporal_checkpoint
+        from train.tracking import EXPERIMENT_MODULO_B, load_runs_dataframe
+        from train.train_behavior_temporal import compare_temporal_models
+
+        features_dir, splits_dir = _write_synthetic_train_val_artifacts(tmp_path, feature_dim=16)
+        checkpoints_dir = tmp_path / "checkpoints"
+        outputs_dir = tmp_path / "outputs"
+        mlruns_dir = tmp_path / "mlruns"
+        tracking_uri = mlruns_dir.resolve().as_uri()
+
+        comparison = compare_temporal_models(
+            features_dir=features_dir,
+            splits_dir=splits_dir,
+            checkpoints_dir=checkpoints_dir,
+            outputs_dir=outputs_dir,
+            archs=("gru", "transformer"),
+            window_size=6,
+            window_stride=3,
+            min_valid_frames=3,
+            fps=5.0,
+            use_kinematics=True,
+            class_weights_mode="sqrt_inv",
+            label_smoothing=0.05,
+            epochs=2,
+            batch_size=4,
+            patience=5,
+            seed=42,
+            log_mlflow=True,
+            tracking_uri=tracking_uri,
+            experiment_name=EXPERIMENT_MODULO_B,
+            device="cpu",
+        )
+
+        assert set(comparison["models"].keys()) == {"gru", "transformer"}
+
+        # Zero arquivos .pt dentro de mlruns/ (ADR-0008)
+        pt_in_mlruns = list(mlruns_dir.rglob("*.pt"))
+        assert pt_in_mlruns == []
+
+        expected_pred_columns = [
+            "clip_id",
+            "track_id",
+            "window_idx",
+            "start_frame_idx",
+            "end_frame_idx",
+            "valid_frames",
+            "true_behavior",
+            "pred_behavior",
+            "confidence",
+            *[f"prob_{beh}" for beh in CANONICAL_BEHAVIORS],
+        ]
+
+        for arch in ("gru", "transformer"):
+            ckpt_path = checkpoints_dir / f"behavior_{arch}_seed42_best.pt"
+            assert ckpt_path.is_file()
+
+            # Checkpoint recarrega em CPU
+            reloaded_model, meta = load_temporal_checkpoint(ckpt_path, device="cpu")
+            assert meta["arch"] == arch
+            assert meta["seed"] == 42
+            assert meta["window_size"] == 6
+            dummy_x = torch.randn(2, 6, meta["input_dim"], dtype=torch.float32)
+            dummy_mask = torch.ones((2, 6), dtype=torch.bool)
+            with torch.no_grad():
+                logits = reloaded_model(dummy_x, dummy_mask)
+            assert logits.shape == (2, NUM_BEHAVIOR_CLASSES)
+            assert torch.isfinite(logits).all()
+
+            # Parquet de predições em val
+            pred_path = outputs_dir / f"val_predictions_{arch}_seed42.parquet"
+            assert pred_path.is_file()
+            pred_df = pd.read_parquet(pred_path)
+            assert list(pred_df.columns) == expected_pred_columns
+            assert len(pred_df) > 0
+            prob_cols = [f"prob_{beh}" for beh in CANONICAL_BEHAVIORS]
+            prob_sums = pred_df[prob_cols].sum(axis=1).to_numpy(dtype=np.float32)
+            np.testing.assert_allclose(prob_sums, np.ones_like(prob_sums), atol=1e-5)
+
+        # Relatórios JSON e Markdown
+        summary_json_path = outputs_dir / "comparison_val_summary.json"
+        summary_md_path = outputs_dir / "comparison_val_table.md"
+        assert summary_json_path.is_file()
+        assert summary_md_path.is_file()
+
+        loaded_summary = json.loads(summary_json_path.read_text(encoding="utf-8"))
+        assert set(loaded_summary["models"].keys()) == {"gru", "transformer"}
+        assert loaded_summary["config"]["seed"] == 42
+        assert loaded_summary["config"]["window_size"] == 6
+
+        md_text = summary_md_path.read_text(encoding="utf-8")
+        assert "gru" in md_text
+        assert "transformer" in md_text
+        assert "running" in md_text
+        assert "grazing" in md_text
+
+        # MLflow registrou 2 runs em EXPERIMENT_MODULO_B com tag split="val"
+        runs_df = load_runs_dataframe(
+            experiment_name=EXPERIMENT_MODULO_B,
+            tracking_uri=tracking_uri,
+        )
+        assert len(runs_df) == 2
+        assert set(runs_df["tags.split"].tolist()) == {"val"}
+        assert set(runs_df["tags.arch"].tolist()) == {"gru", "transformer"}
+        assert set(runs_df["tags.stage"].tolist()) == {"temporal_behavior"}
+
+    def test_cli_main_compare_and_test_split_rejection(self, tmp_path: Path) -> None:
+        from train.train_behavior_temporal import main
+
+        features_dir, splits_dir = _write_synthetic_train_val_artifacts(tmp_path, feature_dim=16)
+        checkpoints_dir = tmp_path / "cli_ckpts"
+        outputs_dir = tmp_path / "cli_outputs"
+
+        rc = main(
+            [
+                "--features-dir",
+                str(features_dir),
+                "--splits-dir",
+                str(splits_dir),
+                "--checkpoints-dir",
+                str(checkpoints_dir),
+                "--outputs-dir",
+                str(outputs_dir),
+                "--compare",
+                "--archs",
+                "gru",
+                "transformer",
+                "--window-size",
+                "6",
+                "--window-stride",
+                "3",
+                "--min-valid-frames",
+                "3",
+                "--epochs",
+                "1",
+                "--batch-size",
+                "4",
+                "--seed",
+                "42",
+            ]
+        )
+        assert rc == 0
+        assert (outputs_dir / "comparison_val_summary.json").is_file()
+        assert (outputs_dir / "comparison_val_table.md").is_file()
+
+        with pytest.raises(ValueError, match="(?i)test|split|rnf02"):
+            main(
+                [
+                    "--features-dir",
+                    str(features_dir),
+                    "--splits-dir",
+                    str(splits_dir),
+                    "--val-split",
+                    "test",
+                ]
+            )
