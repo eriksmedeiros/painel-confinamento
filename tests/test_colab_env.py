@@ -163,6 +163,30 @@ class TestDependencies(unittest.TestCase):
         self.assertEqual(result["installed"], {"torch": "2.5.0"})
         self.assertEqual(result["missing"], ["ultralytics", "mlflow"])
 
+    def test_project_requirements_includes_pyarrow(self) -> None:
+        pkgs = validate_colab_env.parse_requirements(Path("requirements.txt"))
+        self.assertIn("pyarrow", pkgs)
+        expected = {"ultralytics", "timm", "pandas", "numpy", "pillow", "pyarrow", "mlflow"}
+        self.assertTrue(expected.issubset(set(pkgs)))
+
+    def test_pandas_parquet_roundtrip_with_pyarrow(self) -> None:
+        import pandas as pd
+
+        df = pd.DataFrame(
+            {
+                "clip_id": ["clip_001", "clip_002"],
+                "frame_idx": [0, 1],
+                "score": [1.5, 2.0],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            parquet_path = Path(tmp) / "sample.parquet"
+            df.to_parquet(parquet_path, engine="pyarrow", index=False)
+            self.assertTrue(parquet_path.is_file())
+            loaded = pd.read_parquet(parquet_path, engine="pyarrow")
+
+        pd.testing.assert_frame_equal(loaded, df)
+
 
 class TestMlflowAndUltralyticsChecks(unittest.TestCase):
     """Testa o smoke test de MLflow e a validação da integração Ultralytics + MLflow."""
