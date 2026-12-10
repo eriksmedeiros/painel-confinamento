@@ -32,11 +32,14 @@ Thumbs.db
 # === Dados, Pesos de Modelos & Ferramentas Locais ===
 dados/
 .agents/
+openspec/
 *.pt
 *.pth
 *.onnx
 *.npy
 *.parquet
+!outputs/panel_test_bundle/test_predictions_module_b.parquet
 *.zip
 *.tar.gz
 
+materiais-aulas
