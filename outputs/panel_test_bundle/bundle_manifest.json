@@ -1,0 +1,32 @@
+{
+  "schema_version": "1.0",
+  "module_a": {
+    "model_name": "multiclass",
+    "mode": "multiclass",
+    "backbone": "resnet50",
+    "selected_on_val": true,
+    "checkpoint_path": "/content/drive/MyDrive/painel-confinamento/checkpoints/modulo_a/resnet50_multiclass_seed42_best.pt",
+    "checkpoint_sha256": "e27910c8cb81f44ed2a877a6f4edf28b33dadcbae1d180c91beb75d0c3f73da0",
+    "predictions_filename": "test_predictions_module_a.csv",
+    "predictions_sha256": "d2dfb56d1befce52d46c2cc440cb4de46707e25caa742cd82768a3038ac5b452",
+    "num_samples": 227,
+    "mlflow_run_id": "c78b8917df1d4db08fed8257056d9761"
+  },
+  "module_b": {
+    "model_name": "lstm",
+    "arch": "lstm",
+    "selected_on_val": true,
+    "checkpoint_path": "/content/drive/MyDrive/painel-confinamento/checkpoints/modulo_b/temporal/behavior_lstm_seed42_best.pt",
+    "checkpoint_sha256": "d67943c3932fa49416ba074b26961954d094a49e63ae71e4197256947a2623d9",
+    "predictions_filename": "test_predictions_module_b.parquet",
+    "predictions_sha256": "9cd2775b97f401ea3da65543c9d646089229f3d947bf8c82e373a7dca13230d2",
+    "num_clips": 67,
+    "num_windows": 2005,
+    "mlflow_run_id": "416651c9acd74e4ca1721dea71e6fa37",
+    "yolo": {
+      "weights_path": "/content/drive/MyDrive/painel-confinamento/checkpoints/modulo_b/yolo_cvb_yolo11n_seed42_best.pt",
+      "checkpoint_sha256": "f201850ad55699198c7a753fb0a56fe7d6d16c4f0dac5c5d5c542dff851a969f",
+      "mlflow_run_id": "4bf386fb0332491a9e09f655acf86846"
+    }
+  }
+}
