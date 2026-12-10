@@ -417,7 +417,11 @@ def test_verify_hf_space_bundle_isolated_cpu_frozen_mode(tmp_path: Path) -> None
         "if isinstance(c, gr.Markdown) and c.value]; "
         "print(json.dumps({'loaded': loaded, 'markdowns': markdowns}))"
     )
-    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"PYTHONPATH", "PAINEL_MODULE_A_TEST_CSV", "PAINEL_MODULE_B_TEST_PARQUET"}
+    }
     clean_env["PYTHONPATH"] = str(space_dir)
     proc = subprocess.run(
         [sys.executable, "-c", probe_code],
@@ -437,6 +441,32 @@ def test_verify_hf_space_bundle_isolated_cpu_frozen_mode(tmp_path: Path) -> None
         and "frozen_test_predictions" in text
         for text in payload["markdowns"]
     )
+
+
+def test_verify_hf_space_bundle_ignores_host_override_env_vars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """verify_hf_space_bundle isola overrides de ambiente do host ao sondar o Space."""
+    from deploy.build_hf_space import build_hf_space_bundle, verify_hf_space_bundle
+
+    bundle_dir = tmp_path / "panel_test_bundle"
+    _create_frozen_bundle(bundle_dir, include_manifest=True)
+
+    space_dir = tmp_path / "hf_space"
+    build_hf_space_bundle(
+        output_dir=space_dir,
+        splits_dir=SPLITS_DIR,
+        bundle_dir=bundle_dir,
+    )
+
+    monkeypatch.setenv("PAINEL_MODULE_A_TEST_CSV", "/nonexistent/override.csv")
+    monkeypatch.setenv("PAINEL_MODULE_B_TEST_PARQUET", "/nonexistent/override.parquet")
+
+    report = verify_hf_space_bundle(space_dir)
+    assert report["status"] == "ok"
+    assert report["data_origin"] == "frozen_test_predictions"
+    assert report["num_lots"] == 4
 
 
 def test_verify_hf_space_bundle_rejects_tampered_requirements_frontmatter_or_heavy_import(

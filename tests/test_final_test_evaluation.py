@@ -352,6 +352,33 @@ class TestSplitIsolationAndPrechecks:
         assert not output_dir.exists()
         assert not mlruns_dir.exists()
 
+    @pytest.mark.parametrize("raw_manifest", ["{json invalido", "[]"])
+    def test_malformed_bundle_manifest_raises_value_error_before_outputs(
+        self, tmp_path: Path, raw_manifest: str
+    ) -> None:
+        fbsi_dir, splits_dir, _ = _create_synthetic_test_split_and_images(tmp_path)
+        multiclass_ckpt, ordinal_ckpt = _create_synthetic_checkpoints(tmp_path)
+        output_dir = tmp_path / "out"
+        mlruns_dir = tmp_path / "mlruns"
+        bad_bundle = tmp_path / "bad_bundle"
+        bad_bundle.mkdir(parents=True, exist_ok=True)
+        (bad_bundle / BUNDLE_MANIFEST_FILENAME).write_text(raw_manifest, encoding="utf-8")
+
+        with pytest.raises(ValueError, match="bundle_manifest"):
+            evaluate_test_modulo_a(
+                multiclass_checkpoint=multiclass_ckpt,
+                ordinal_checkpoint=ordinal_ckpt,
+                images_dir=fbsi_dir,
+                splits_dir=splits_dir,
+                output_dir=output_dir,
+                panel_bundle_dir=bad_bundle,
+                log_mlflow=True,
+                tracking_uri=mlruns_dir.resolve().as_uri(),
+                device="cpu",
+            )
+        assert not output_dir.exists()
+        assert not mlruns_dir.exists()
+
 
 class TestSingleRunLockAndReproducibility:
     def test_anti_reexecution_lock_requires_force_and_preserves_outputs(
@@ -590,6 +617,7 @@ class TestMetricsComparisonManifestAndMlflow:
             assert act["action_confusion_matrix"] == expected_act["action_confusion_matrix"]
 
         md_text = comparison_md_path.read_text(encoding="utf-8")
+        md_text.encode("cp1252")  # Garante compatibilidade com stdout Windows cp1252
         assert "multiclass" in md_text
         assert "ordinal" in md_text
         assert "RF07" in md_text

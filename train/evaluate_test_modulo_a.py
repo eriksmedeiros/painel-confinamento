@@ -442,9 +442,26 @@ def _log_mode_to_mlflow(
         return str(run.info.run_id)
 
 
+def _load_existing_bundle_manifest(panel_bundle_dir: Path | None) -> dict[str, Any]:
+    """Pré-valida ``bundle_manifest.json`` existente antes de escrever qualquer saída."""
+    if panel_bundle_dir is None:
+        return {}
+    manifest_path = panel_bundle_dir / BUNDLE_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        return {}
+    try:
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"bundle_manifest.json inválido em {manifest_path}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise ValueError(f"bundle_manifest.json deve conter um objeto JSON em {manifest_path}.")
+    return dict(loaded)
+
+
 def _export_panel_bundle(
     *,
     panel_bundle_dir: Path,
+    existing_manifest: Mapping[str, Any],
     winner_mode: str,
     winner_csv_path: Path,
     winner_entry: Mapping[str, Any],
@@ -457,15 +474,7 @@ def _export_panel_bundle(
     bundle_csv_sha256 = compute_file_sha256(bundle_csv_path)
 
     manifest_path = panel_bundle_dir / BUNDLE_MANIFEST_FILENAME
-    bundle_manifest: dict[str, Any] = {}
-    if manifest_path.is_file():
-        try:
-            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"bundle_manifest.json inválido em {manifest_path}: {exc}") from exc
-        if not isinstance(loaded, dict):
-            raise ValueError(f"bundle_manifest.json deve conter um objeto JSON em {manifest_path}.")
-        bundle_manifest.update(loaded)
+    bundle_manifest = dict(existing_manifest)
 
     bundle_manifest["schema_version"] = SCHEMA_VERSION
     bundle_manifest["module_a"] = {
@@ -492,7 +501,7 @@ def _format_pct(value: float) -> str:
 
 
 def format_test_comparison_markdown(summary: Mapping[str, Any]) -> str:
-    """Renderiza relatório comparativo final no split ``test`` do Módulo A (PT-BR)."""
+    """Renderiza relatório comparativo final no split ``test`` do Módulo A (PT-BR, cp1252-safe)."""
     models: Mapping[str, Mapping[str, Any]] = summary["models"]
     ordered_modes = [m for m in VALID_MODES if m in models] + sorted(
         m for m in models if m not in VALID_MODES
@@ -537,7 +546,7 @@ def format_test_comparison_markdown(summary: Mapping[str, Any]) -> str:
             "",
             (
                 "| Abordagem | Acurácia de Ação | Taxa Global de Erro de Ação "
-                "| Taxa entre Erros de Escore | Direção Oposta (`aumentar ↔ reduzir`) "
+                "| Taxa entre Erros de Escore | Direção Oposta (`aumentar <-> reduzir`) "
                 "| Erros Inofensivos |"
             ),
             "| --- | ---: | ---: | ---: | ---: | ---: |",
@@ -673,6 +682,9 @@ def evaluate_test_modulo_a(
     out_dir = Path(output_dir)
     _check_anti_reexecution_lock(out_dir, force=force)
 
+    bundle_dir_path = Path(panel_bundle_dir) if panel_bundle_dir is not None else None
+    existing_bundle_manifest = _load_existing_bundle_manifest(bundle_dir_path)
+
     resolved_device = _resolve_device(device)
     ckpt_paths = {
         "multiclass": Path(multiclass_checkpoint),
@@ -803,9 +815,10 @@ def evaluate_test_modulo_a(
     )
     outputs_manifest["comparison_md"] = str(comparison_md_path)
 
-    if panel_bundle_dir is not None:
+    if bundle_dir_path is not None:
         bundle_csv_path, bundle_manifest_path = _export_panel_bundle(
-            panel_bundle_dir=Path(panel_bundle_dir),
+            panel_bundle_dir=bundle_dir_path,
+            existing_manifest=existing_bundle_manifest,
             winner_mode=validation_winner,
             winner_csv_path=prediction_csv_paths[validation_winner],
             winner_entry=models_summary[validation_winner],

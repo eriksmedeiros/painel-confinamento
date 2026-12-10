@@ -484,7 +484,11 @@ def _run_isolated_space_probe(space_path: Path, *, allow_demo_fallback: bool) ->
         "    'rnf06_notice_present': rnf06_ok,\n"
         "}))\n"
     )
-    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"PYTHONPATH", "PAINEL_MODULE_A_TEST_CSV", "PAINEL_MODULE_B_TEST_PARQUET"}
+    }
     clean_env["PYTHONPATH"] = str(space_path)
     proc = subprocess.run(
         [sys.executable, "-c", probe_script],
