@@ -200,8 +200,15 @@ def _serialize_reading(reading: BunkReading) -> dict[str, Any]:
     }
 
 
+def _format_number(value: float) -> str:
+    return f"{value:.1f}".replace(".", ",")
+
+
 def _format_trigger_summary(readings: Sequence[BunkReading]) -> str:
-    return ", ".join(f"{r.feeding_time} (escore {r.score:.1f})" for r in readings)
+    times = [r.feeding_time for r in readings]
+    if len(times) == 1:
+        return f"no trato das {times[0]}"
+    return f"nos tratos das {', '.join(times[:-1])} e {times[-1]}"
 
 
 def _max_consecutive_critical(readings: Sequence[BunkReading], critical_score: float) -> int:
@@ -259,9 +266,9 @@ def evaluate_lot_alerts(
                 severity=AlertSeverity.ALTA,
                 title="Sobra alta com baixa atividade alimentar",
                 message=(
-                    f"{lot_id}: sobra alta registrada em [{trigger_summary}] com atividade "
-                    f"alimentar média de {avg_feeding_minutes:.1f} min/h "
-                    f"(abaixo do limiar de {thresholds.low_feeding_min_per_hour:.1f} min/h)."
+                    f"Sobra alta {trigger_summary}, com atividade alimentar média de "
+                    f"{_format_number(avg_feeding_minutes)} min/h (esperado acima de "
+                    f"{_format_number(thresholds.low_feeding_min_per_hour)} min/h)."
                 ),
                 recommendation=(
                     "Investigar possíveis causas de recusa alimentar (sanidade, qualidade da "
@@ -286,12 +293,12 @@ def evaluate_lot_alerts(
                 lot_id=lot_id,
                 rule_id=AlertRuleId.CLEAN_BUNK_HIGH_FEEDING,
                 severity=AlertSeverity.MEDIA,
-                title="Cocho limpo com alta atividade alimentar (possível suboferta)",
+                title="Cocho limpo com alta atividade alimentar",
                 message=(
-                    f"{lot_id}: cocho limpo em [{trigger_summary}] combinado com atividade "
-                    f"alimentar média elevada de {avg_feeding_minutes:.1f} min/h "
-                    f"(limiar >= {thresholds.high_feeding_min_per_hour:.1f} min/h), sugerindo "
-                    "possível suboferta de ração."
+                    f"Cocho limpo {trigger_summary}, com atividade alimentar média de "
+                    f"{_format_number(avg_feeding_minutes)} min/h (acima de "
+                    f"{_format_number(thresholds.high_feeding_min_per_hour)} min/h). "
+                    "Pode estar faltando ração."
                 ),
                 recommendation=(
                     "Avaliar aumento gradual da oferta de ração conforme protocolo de leitura "
@@ -322,13 +329,14 @@ def evaluate_lot_alerts(
                 severity=AlertSeverity.MEDIA,
                 title="Sobra crítica recorrente no cocho",
                 message=(
-                    f"{lot_id}: sobra crítica (escore >= {thresholds.critical_leftover_score:.1f}) "
-                    f"em [{critical_summary}] — máximo consecutivo de {max_consecutive} trato(s) "
-                    f"({len(critical_readings)}/{len(bunk_readings)} tratos do dia)."
+                    f"Sobra crítica (escore {_format_number(thresholds.critical_leftover_score)} "
+                    f"ou mais) {critical_summary}: {len(critical_readings)} de "
+                    f"{len(bunk_readings)} tratos do dia, {max_consecutive} "
+                    f"{'seguido' if max_consecutive == 1 else 'seguidos'}."
                 ),
                 recommendation=(
-                    "Revisar formulação/mistura da dieta, manejo de fornecimento e reduzir o "
-                    "volume do trato para evitar desperdício e acidose."
+                    "Revisar a formulação e a mistura da dieta e o manejo de fornecimento, e "
+                    "reduzir o volume do trato para evitar desperdício e acidose."
                 ),
                 evidence={
                     "lot_id": lot_id,

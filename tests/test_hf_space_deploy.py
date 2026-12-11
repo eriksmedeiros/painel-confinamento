@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -690,6 +691,98 @@ def test_build_hf_static_space_bundle_structure_frontmatter_and_embedded_json(
     assert "CC BY 4.0" in html_text
     assert "CC BY-NC-SA 4.0" in html_text
     assert "MIT" in html_text
+
+
+def test_static_payload_carries_display_labels(tmp_path: Path) -> None:
+    """JSON do Static Space ganha rótulos de exibição aditivos vindos dos helpers Python."""
+    from app.dashboard import SIMULATION_NOTICE_SHORT, action_label
+    from deploy.build_hf_space import build_hf_static_space_bundle
+
+    bundle_dir = tmp_path / "panel_test_bundle"
+    _create_frozen_bundle(bundle_dir, include_manifest=True)
+    space_dir = tmp_path / "static_labels"
+    build_hf_static_space_bundle(space_dir, splits_dir=SPLITS_DIR, bundle_dir=bundle_dir)
+    sim_json = json.loads((space_dir / "simulated_day.json").read_text(encoding="utf-8"))
+
+    assert sim_json["notice"]["short_text"] == SIMULATION_NOTICE_SHORT
+    assert "rnf06_text" in sim_json["notice"]
+    statuses = {"Tudo certo", "Atenção", "Crítico"}
+    for lot in sim_json["lots"]:
+        summary = lot["summary"]
+        assert summary["status_label"] in statuses
+        assert summary["action_label"] == action_label(summary["predominant_action"])
+        for reading in lot["bunk_readings"]:
+            assert reading["action_label"] == action_label(reading["action"])
+        for alert in lot["alerts"]:
+            assert alert["status_label"] in {"Atenção", "Crítico"}
+            assert "rule_id" in alert
+    assert [lot["summary"]["status_label"] for lot in sim_json["lots"]] == [
+        "Tudo certo",
+        "Crítico",
+        "Atenção",
+        "Atenção",
+    ]
+
+
+def _visible_static_markup(html_text: str) -> str:
+    without_scripts = re.sub(r"<script\b.*?</script>", "", html_text, flags=re.DOTALL)
+    without_style = re.sub(r"<style\b.*?</style>", "", without_scripts, flags=re.DOTALL)
+    return re.sub(r"<details\b.*?</details>", "", without_style, flags=re.DOTALL)
+
+
+def test_static_index_visible_ui_is_plain_and_progressive(tmp_path: Path) -> None:
+    """Vista principal sem jargão; detalhes técnicos recolhidos guardam rastreabilidade."""
+    from app.dashboard import SIMULATION_NOTICE_SHORT
+    from deploy.build_hf_space import build_hf_static_space_bundle, verify_hf_static_space_bundle
+
+    bundle_dir = tmp_path / "panel_test_bundle"
+    _create_frozen_bundle(bundle_dir, include_manifest=True)
+    space_dir = tmp_path / "static_ui"
+    build_hf_static_space_bundle(space_dir, splits_dir=SPLITS_DIR, bundle_dir=bundle_dir)
+    html_text = (space_dir / "index.html").read_text(encoding="utf-8")
+    visible = _visible_static_markup(html_text)
+
+    for jargon in ("RNF", "<code", "frozen_test_predictions", "SHA-256", "schema_version", "SDSU"):
+        assert jargon not in visible, f"Jargão visível fora dos detalhes técnicos: {jargon}"
+
+    banner = re.search(
+        r'<section id="rnf06-notice-banner"[^>]*>(.*?)</section>', visible, flags=re.DOTALL
+    )
+    assert banner is not None
+    assert SIMULATION_NOTICE_SHORT in banner.group(1)
+    assert "CC BY 4.0" in visible and "CC BY-NC-SA 4.0" in visible and "MIT" in visible
+
+    details = re.search(
+        r'<details id="technical-details"[^>]*>(.*?)</details>', html_text, flags=re.DOTALL
+    )
+    assert details is not None
+    assert '<details id="technical-details" open' not in html_text
+    for trace in ("RNF06", "FBSI", "CVB", "frozen_test_predictions", "lstm"):
+        assert trace in details.group(1)
+
+    style = re.search(r"<style>(.*?)</style>", html_text, flags=re.DOTALL).group(1)
+    assert "text-transform: uppercase" not in style
+    assert "min-width: 640px" not in style
+    assert "prefers-reduced-motion" in style
+    assert ":focus-visible" in style
+    assert ".container > *, .tech > * { min-width: 0; }" in style
+
+    script = html_text.split('<script id="simulated-day-data"')[1].split("</script>", 1)[1]
+    for smell in ("alert.rule_id", '"Alim "', "(grazing)", "(drinking)", "(ruminating)", "MÉDIA"):
+        assert smell not in script, f"Texto de desenvolvedor no JS da vista: {smell}"
+    assert "Intl.NumberFormat" in script
+    assert "function updateTabs" in script
+    assert script.count("kpi(") - script.count("function kpi(") == 3
+    assert 'selectLot(btn.getAttribute("data-lot-id"), false)' not in script
+    assert "status_label" in script and "action_label" in script
+
+    head_html, marker, tail_html = html_text.partition('<script id="simulated-day-data"')
+    (space_dir / "index.html").write_text(
+        head_html.replace(SIMULATION_NOTICE_SHORT, "aviso removido") + marker + tail_html,
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="faixa"):
+        verify_hf_static_space_bundle(space_dir)
 
 
 def test_build_hf_static_space_bundle_provenance_sha256_and_without_manifest(

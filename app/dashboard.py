@@ -18,6 +18,7 @@ from app.simulated_day import (
     SimulatedLot,
     load_simulated_day,
 )
+from models.bunk_action import ManagementAction
 
 SIMULATION_AND_DOMAIN_NOTICE: str = (
     "**Aviso Obrigatório (`RNF06`) — Dia Simulado e Domínios Distintos:** "
@@ -27,6 +28,11 @@ SIMULATION_AND_DOMAIN_NOTICE: str = (
     "Os módulos combinam **domínios distintos**: fotos de leitura de cocho de **confinamento "
     "de bovinos de corte no Brasil** (**FBSI** — UFMG/UFJF) e vídeos de **bovinos Angus em "
     "pastejo na Austrália** (**CVB** — CSIRO)."
+)
+
+SIMULATION_NOTICE_SHORT: str = (
+    "Dia simulado para demonstração: combina fotos de cocho de confinamentos no Brasil "
+    "com vídeos de bovinos a pasto na Austrália."
 )
 
 _ORIGIN_DESCRIPTIONS: dict[str, str] = {
@@ -43,6 +49,35 @@ _SEVERITY_LABELS: dict[AlertSeverity, str] = {
     AlertSeverity.ALTA: "ALTA",
     AlertSeverity.MEDIA: "MÉDIA",
 }
+
+
+_STATUS_LABELS: dict[AlertSeverity, str] = {
+    AlertSeverity.ALTA: "Crítico",
+    AlertSeverity.MEDIA: "Atenção",
+}
+
+_ACTION_LABELS: dict[str, str] = {
+    ManagementAction.AUMENTAR.value: "Aumentar oferta",
+    ManagementAction.MANTER.value: "Manter oferta",
+    ManagementAction.REDUZIR.value: "Reduzir oferta",
+}
+
+
+def lot_status_label(severity: AlertSeverity | None) -> str:
+    """Traduz a maior severidade do lote em status para o produtor."""
+    if severity is None:
+        return "Tudo certo"
+    return _STATUS_LABELS[AlertSeverity(severity)]
+
+
+def action_label(action: ManagementAction | str) -> str:
+    """Traduz a ação de manejo em rótulo legível."""
+    return _ACTION_LABELS[str(action)]
+
+
+def format_number_ptbr(value: float, digits: int = 1) -> str:
+    """Formata número com vírgula decimal."""
+    return f"{value:.{digits}f}".replace(".", ",")
 
 
 def format_notice_banner(simulated_day: SimulatedDay) -> str:
@@ -86,41 +121,30 @@ def format_lots_overview_table(simulated_day: SimulatedDay) -> pd.DataFrame:
 
 def format_lot_summary_markdown(lot: SimulatedLot) -> str:
     """Formata o cabeçalho resumido com indicadores do lote selecionado."""
-    severity_text = _format_severity_label(lot.highest_severity)
     return (
-        f"### {lot.lot_name}\n\n"
-        f"- **Escore Médio SDSU:** `{lot.mean_bunk_score:.2f}` | "
-        f"**Ação Predominante:** `{lot.predominant_action}`\n"
-        f"- **Atividade Alimentar Média (grazing):** `{lot.avg_feeding_minutes:.1f} min/h` | "
-        f"**Água (drinking):** `{lot.avg_drinking_minutes:.1f} min/h` | "
-        f"**Ruminação (ruminating):** `{lot.avg_ruminating_minutes:.1f} min/h`\n"
-        f"- **Alertas Ativos:** `{len(lot.alerts)}` | **Maior Severidade:** `{severity_text}`"
+        f"### {lot.lot_id} · {lot.profile_label}\n\n"
+        f"Status: {lot_status_label(lot.highest_severity)} · "
+        f"Ação do dia: {action_label(lot.predominant_action)}\n\n"
+        f"Escore de cocho {format_number_ptbr(lot.mean_bunk_score, 2)} · "
+        f"Atividade alimentar {format_number_ptbr(lot.avg_feeding_minutes)} min/h"
     )
 
 
 def _format_single_alert_card(alert: ManagementAlert) -> str:
-    severity_label = _format_severity_label(alert.severity)
-    evidence_pairs = ", ".join(
-        f"`{key}={value}`"
-        for key, value in alert.evidence.items()
-        if key not in ("lot_id", "trigger_feedings", "critical_feedings")
-    )
-    evidence_line = f"- **Evidências:** {evidence_pairs}\n" if evidence_pairs else ""
     return (
-        f"#### [{severity_label}] {alert.title} (`{alert.rule_id.value}`)\n"
-        f"- **Diagnóstico:** {alert.message}\n"
-        f"{evidence_line}"
-        f"- **Recomendação:** {alert.recommendation}"
+        f"#### {lot_status_label(alert.severity)}: {alert.title}\n\n"
+        f"{alert.message}\n\n"
+        f"Recomendação: {alert.recommendation}"
     )
 
 
 def format_lot_alerts_markdown(lot: SimulatedLot) -> str:
     """Formata os cartões de alerta de manejo ou estado sem alertas do lote."""
     if not lot.alerts:
-        return "### Alertas de Manejo\n\nNenhum alerta ativo para este lote."
+        return "### Alertas\n\nNenhum alerta ativo para este lote."
 
     cards = "\n\n".join(_format_single_alert_card(alert) for alert in lot.alerts)
-    return f"### Alertas de Manejo ({len(lot.alerts)})\n\n{cards}"
+    return f"### Alertas\n\n{cards}"
 
 
 def format_bunk_readings_table(lot: SimulatedLot) -> pd.DataFrame:

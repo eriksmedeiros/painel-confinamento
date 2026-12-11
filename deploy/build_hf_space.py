@@ -345,11 +345,14 @@ def _serialize_simulated_day(
     from app.dashboard import (
         _ORIGIN_DESCRIPTIONS,
         SIMULATION_AND_DOMAIN_NOTICE,
+        SIMULATION_NOTICE_SHORT,
         _format_severity_label,
+        action_label,
         format_lot_alerts_markdown,
         format_lot_summary_markdown,
         format_lots_overview_table,
         format_notice_banner,
+        lot_status_label,
     )
 
     overview_df = format_lots_overview_table(simulated_day)
@@ -402,6 +405,8 @@ def _serialize_simulated_day(
                         str(lot.highest_severity) if lot.highest_severity is not None else None
                     ),
                     "highest_severity_label": _format_severity_label(lot.highest_severity),
+                    "status_label": lot_status_label(lot.highest_severity),
+                    "action_label": action_label(lot.predominant_action),
                     "markdown": format_lot_summary_markdown(lot),
                 },
                 "alerts_markdown": format_lot_alerts_markdown(lot),
@@ -415,6 +420,7 @@ def _serialize_simulated_day(
                             float(reading.confidence) if reading.confidence is not None else None
                         ),
                         "action": str(reading.action),
+                        "action_label": action_label(reading.action),
                     }
                     for reading in lot.bunk_readings
                 ],
@@ -425,6 +431,7 @@ def _serialize_simulated_day(
                         "rule_id": alert.rule_id.value,
                         "severity": alert.severity.value,
                         "severity_label": _format_severity_label(alert.severity),
+                        "status_label": lot_status_label(alert.severity),
                         "title": alert.title,
                         "message": alert.message,
                         "recommendation": alert.recommendation,
@@ -442,6 +449,7 @@ def _serialize_simulated_day(
         "seed": simulated_day.seed,
         "notice": {
             "rnf06_text": SIMULATION_AND_DOMAIN_NOTICE,
+            "short_text": SIMULATION_NOTICE_SHORT,
             "banner_markdown": format_notice_banner(simulated_day),
             "origin_description": _ORIGIN_DESCRIPTIONS.get(
                 simulated_day.data_origin, simulated_day.data_origin
@@ -569,456 +577,296 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
       --primary: #1b5e3a;
       --primary-soft: #e6f2eb;
       --notice-bg: #fff8e7;
-      --notice-border: #d97706;
+      --notice-border: #e6be73;
       --high-bg: #fee2e2;
       --high-fg: #991b1b;
       --med-bg: #fef3c7;
       --med-fg: #92400e;
       --ok-bg: #dcfce7;
       --ok-fg: #166534;
-      --info-bg: #e0f2fe;
-      --info-fg: #075985;
       --bar-feed: #16a34a;
-      --bar-drink: #0284c7;
-      --bar-rum: #d97706;
-      --bar-rest: #94a3b8;
+      --track: #e9eee6;
       --radius: 12px;
-      --shadow: 0 2px 10px rgba(24, 35, 28, 0.05);
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      font-size: 16px;
+      line-height: 1.55;
       background: var(--bg);
       color: var(--text);
-      line-height: 1.5;
-    }
-    code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.88em;
-      background: rgba(24, 35, 28, 0.06);
-      padding: 0.1em 0.35em;
-      border-radius: 4px;
-    }
-    code.sha {
-      word-break: break-all;
-      font-size: 0.78em;
     }
     .container {
-      max-width: 1180px;
+      max-width: 960px;
       margin: 0 auto;
-      padding: 1.5rem 1rem 3rem;
+      padding: 2rem 1rem 3rem;
       display: grid;
-      gap: 1.25rem;
+      gap: 1.5rem;
     }
-    .header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-    }
-    .header h1 {
+    h1, h2, h3, h4 { line-height: 1.25; margin: 0; }
+    .header h1 { font-size: clamp(1.5rem, 3vw, 1.9rem); color: var(--primary); }
+    .subtitle { margin: 0.25rem 0 0; color: var(--muted); }
+    .notice {
       margin: 0;
-      font-size: clamp(1.5rem, 2.8vw, 2.05rem);
-      color: var(--primary);
-      letter-spacing: -0.02em;
-    }
-    .subtitle {
-      margin: 0.2rem 0 0;
-      color: var(--muted);
-      font-size: 0.95rem;
-    }
-    .notice-banner {
+      padding: 0.6rem 0.9rem;
       background: var(--notice-bg);
-      border: 1px solid #f3cf87;
-      border-left: 5px solid var(--notice-border);
-      border-radius: var(--radius);
-      padding: 1rem 1.15rem;
-      box-shadow: var(--shadow);
-    }
-    .notice-banner p { margin: 0 0 0.65rem; font-size: 0.94rem; }
-    .notice-banner p:last-child { margin-bottom: 0; }
-    .notice-meta {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.5rem;
-      align-items: center;
-      font-size: 0.85rem;
-      color: #6b4407;
-    }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 1.15rem 1.25rem;
-      box-shadow: var(--shadow);
-    }
-    .card h2 {
-      margin: 0 0 0.9rem;
-      font-size: 1.15rem;
-      color: var(--text);
-    }
-    .card h3 {
-      margin: 0 0 0.75rem;
-      font-size: 1rem;
-      color: var(--text);
-    }
-    .table-wrap {
-      overflow-x: auto;
-      border: 1px solid var(--border);
+      border: 1px solid var(--notice-border);
       border-radius: 8px;
+      font-size: 0.92rem;
     }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 0.9rem;
-      min-width: 640px;
-    }
-    th, td {
-      padding: 0.62rem 0.75rem;
-      text-align: left;
-      border-bottom: 1px solid var(--border);
-      vertical-align: middle;
-    }
-    th {
-      background: var(--surface-alt);
-      font-weight: 600;
-      color: var(--muted);
-      font-size: 0.82rem;
-      text-transform: uppercase;
-      letter-spacing: 0.03em;
-    }
-    tbody tr:last-child td { border-bottom: none; }
-    .overview-row {
-      cursor: pointer;
-      transition: background-color 0.15s ease;
-    }
-    .overview-row:hover { background: #f2f7f3; }
-    .overview-row.active-row { background: var(--primary-soft); }
-    .pill {
-      display: inline-block;
-      padding: 0.16rem 0.55rem;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      white-space: nowrap;
-    }
-    .pill-alta { background: var(--high-bg); color: var(--high-fg); }
-    .pill-media { background: var(--med-bg); color: var(--med-fg); }
-    .pill-none { background: #e2e8f0; color: #334155; }
-    .pill-aumentar { background: var(--ok-bg); color: var(--ok-fg); }
-    .pill-manter { background: var(--info-bg); color: var(--info-fg); }
-    .pill-reduzir { background: var(--high-bg); color: var(--high-fg); }
-    .pill-origin { background: #fff; border: 1px solid #e6be73; color: #78350f; }
-    .lot-tabs {
+    .lots {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-      gap: 0.65rem;
-      margin-bottom: 1rem;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 0.75rem;
     }
     .lot-tab {
       appearance: none;
-      border: 1px solid var(--border);
-      background: var(--surface-alt);
-      color: var(--text);
-      border-radius: 10px;
-      padding: 0.72rem 0.85rem;
+      font: inherit;
+      color: inherit;
       text-align: left;
       cursor: pointer;
-      display: flex;
-      flex-direction: column;
-      gap: 0.25rem;
-      transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.1s ease;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 0.9rem 1rem;
+      display: grid;
+      gap: 0.35rem;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
     }
-    .lot-tab:hover { border-color: var(--primary); background: #f1f7f3; }
+    .lot-tab:hover { border-color: var(--primary); }
     .lot-tab[aria-selected="true"] {
       border-color: var(--primary);
       background: var(--primary-soft);
       box-shadow: inset 0 0 0 1px var(--primary);
     }
-    .lot-tab-head {
-      display: flex;
+    .lot-name { font-weight: 700; }
+    .lot-profile { font-size: 0.88rem; color: var(--muted); }
+    .lot-action { font-size: 0.92rem; }
+    .status {
+      justify-self: start;
+      display: inline-flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 0.5rem;
-      font-weight: 700;
-      font-size: 0.96rem;
+      gap: 0.4rem;
+      padding: 0.1rem 0.6rem;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      font-weight: 600;
     }
-    .lot-tab-sub {
-      font-size: 0.82rem;
-      color: var(--muted);
+    .status::before {
+      content: "";
+      width: 0.5rem;
+      height: 0.5rem;
+      border-radius: 50%;
+      background: currentColor;
     }
-    .kpi-grid {
+    .status-ok { background: var(--ok-bg); color: var(--ok-fg); }
+    .status-warn { background: var(--med-bg); color: var(--med-fg); }
+    .status-crit { background: var(--high-bg); color: var(--high-fg); }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
-      gap: 0.7rem;
-      margin-bottom: 1.1rem;
+      gap: 1.75rem;
+    }
+    .panel h2 { font-size: 1.25rem; }
+    .panel h3 { font-size: 1rem; margin-bottom: 0.75rem; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 0.75rem;
+      margin-top: 1rem;
     }
     .kpi {
       background: var(--surface-alt);
       border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 0.7rem 0.85rem;
+      border-radius: 10px;
+      padding: 0.8rem 1rem;
     }
-    .kpi-label {
-      font-size: 0.78rem;
-      color: var(--muted);
-      margin-bottom: 0.2rem;
-    }
-    .kpi-value {
-      font-size: 1.2rem;
-      font-weight: 700;
-      color: var(--text);
-    }
-    .detail-stack {
-      display: grid;
-      gap: 1.1rem;
-    }
-    .alerts-list {
-      display: grid;
-      gap: 0.75rem;
-    }
-    .alert-card {
+    .kpi-label { font-size: 0.85rem; color: var(--muted); }
+    .kpi-value { font-size: 1.3rem; font-weight: 700; }
+    .kpi-hint { font-size: 0.8rem; color: var(--muted); }
+    .alerts { display: grid; gap: 0.75rem; }
+    .alert {
       border: 1px solid var(--border);
-      border-radius: 9px;
-      padding: 0.85rem 1rem;
-      background: #fffdfb;
-    }
-    .alert-card.sev-alta { border-left: 4px solid #dc2626; background: #fff7f7; }
-    .alert-card.sev-media { border-left: 4px solid #d97706; background: #fffbeb; }
-    .alert-empty {
-      border: 1px dashed var(--border);
-      border-radius: 9px;
-      padding: 0.85rem 1rem;
-      color: var(--muted);
-      background: var(--surface-alt);
-    }
-    .alert-head {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 0.5rem;
-      margin-bottom: 0.45rem;
-    }
-    .alert-title { font-weight: 700; font-size: 0.96rem; }
-    .alert-body p { margin: 0.25rem 0; font-size: 0.9rem; }
-    .legend {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.9rem;
-      margin-bottom: 0.75rem;
-      font-size: 0.84rem;
-      color: var(--muted);
-    }
-    .legend-item { display: inline-flex; align-items: center; gap: 0.35rem; }
-    .swatch {
-      width: 12px;
-      height: 12px;
-      border-radius: 3px;
-      display: inline-block;
-    }
-    .bars-wrap {
+      border-left-width: 4px;
+      border-radius: 10px;
+      padding: 0.9rem 1rem;
       display: grid;
-      gap: 0.55rem;
-      margin-bottom: 1rem;
+      gap: 0.4rem;
     }
+    .alert-crit { border-left-color: var(--high-fg); background: #fff7f7; }
+    .alert-warn { border-left-color: var(--med-fg); background: #fffbeb; }
+    .alert h4 { font-size: 1rem; }
+    .alert p { margin: 0; }
+    .alert-rec-label { font-weight: 600; }
+    .empty {
+      margin: 0;
+      padding: 0.9rem 1rem;
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+      color: var(--muted);
+    }
+    .bars { display: grid; gap: 0.5rem; }
     .bar-row {
       display: grid;
-      grid-template-columns: 56px 1fr auto;
-      gap: 0.65rem;
+      grid-template-columns: 3.2rem 1fr 4.5rem;
+      gap: 0.75rem;
       align-items: center;
-      font-size: 0.85rem;
+      font-size: 0.9rem;
     }
-    .bar-hour { font-weight: 600; color: var(--text); }
     .bar-track {
-      height: 20px;
-      background: #e9eee6;
-      border-radius: 6px;
-      overflow: hidden;
-      display: flex;
-      width: 100%;
-      border: 1px solid var(--border);
-    }
-    .bar-seg { height: 100%; transition: width 0.2s ease; }
-    .bar-values {
-      font-size: 0.8rem;
-      color: var(--muted);
-      white-space: nowrap;
-    }
-    .mini-bar-wrap {
-      display: flex;
-      align-items: center;
-      gap: 0.45rem;
-    }
-    .mini-track {
-      width: 58px;
-      height: 8px;
-      background: #e9eee6;
+      height: 14px;
+      background: var(--track);
       border-radius: 999px;
       overflow: hidden;
-      flex-shrink: 0;
     }
-    .mini-fill { height: 100%; border-radius: 999px; }
-    .footer {
+    .bar-fill { height: 100%; background: var(--bar-feed); border-radius: 999px; }
+    .bar-value { text-align: right; color: var(--muted); }
+    .caption { margin: 0.75rem 0 0; font-size: 0.85rem; color: var(--muted); }
+    details {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 1.15rem 1.25rem;
-      box-shadow: var(--shadow);
-      display: grid;
-      gap: 0.9rem;
-      font-size: 0.88rem;
+      padding: 0.9rem 1.25rem;
     }
-    .prov-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-      gap: 0.8rem;
-    }
-    .prov-card {
+    summary { cursor: pointer; font-weight: 600; }
+    .tech { display: grid; gap: 1.25rem; margin-top: 1rem; font-size: 0.9rem; }
+    .tech h3 { font-size: 0.95rem; margin-bottom: 0.5rem; }
+    .tech p { margin: 0 0 0.5rem; }
+    .tech code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.85em;
       background: var(--surface-alt);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 0.75rem 0.9rem;
+      border-radius: 4px;
+      padding: 0 0.3em;
+    }
+    code.sha { word-break: break-all; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td {
+      padding: 0.45rem 0.6rem;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { font-weight: 600; color: var(--muted); }
+    .prov-grid {
       display: grid;
-      gap: 0.35rem;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 0.75rem;
     }
-    .prov-card h4 { margin: 0 0 0.2rem; font-size: 0.92rem; color: var(--primary); }
-    .licenses-list {
-      margin: 0;
-      padding-left: 1.15rem;
-      color: var(--muted);
-    }
-    @media (max-width: 720px) {
-      .bar-row { grid-template-columns: 48px 1fr; }
-      .bar-values { grid-column: 1 / -1; }
+    .prov-card { display: grid; gap: 0.3rem; }
+    .prov-card h4 { font-size: 0.9rem; }
+    .footer { font-size: 0.85rem; color: var(--muted); text-align: center; }
+    .footer p { margin: 0; }
+    .container > *, .tech > * { min-width: 0; }
+    code { overflow-wrap: anywhere; }
+    :focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; }
     }
   </style>
 </head>
 <body>
   <main class="container">
     <header class="header">
-      <div>
-        <h1>Painel Diário do Confinamento</h1>
-        <p class="subtitle">
-          Leitura de cocho (SDSU — Módulo A) e comportamento bovino em vídeo (Módulo B)
-        </p>
-      </div>
+      <h1>Painel Diário do Confinamento</h1>
+      <p class="subtitle">Leitura de cocho e comportamento do rebanho</p>
     </header>
 
-    <section id="rnf06-notice-banner" class="notice-banner" aria-label="Aviso obrigatório RNF06">
-      __RNF06_BANNER_HTML__
+    <section id="rnf06-notice-banner" aria-label="Aviso">
+      <p class="notice">__NOTICE_SHORT__</p>
     </section>
 
-    <section class="card" aria-labelledby="overview-heading">
-      <h2 id="overview-heading">Visão Geral dos Lotes</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Lote</th>
-              <th>Perfil Simulado</th>
-              <th>Escore Médio SDSU</th>
-              <th>Ação Predominante</th>
-              <th>Alimentação (min/h)</th>
-              <th>Água (min/h)</th>
-              <th>Ruminação (min/h)</th>
-              <th>Alertas</th>
-              <th>Maior Severidade</th>
-            </tr>
-          </thead>
-          <tbody id="overview-tbody"></tbody>
-        </table>
+    <section aria-label="Lotes">
+      <div id="lot-tabs" class="lots" role="tablist" aria-label="Lotes"></div>
+    </section>
+
+    <section id="lot-panel" class="panel" role="tabpanel" aria-live="polite">
+      <div id="lot-header"></div>
+      <div>
+        <h3>Alertas</h3>
+        <div id="lot-alerts" class="alerts"></div>
+      </div>
+      <div>
+        <h3>Atividade alimentar ao longo do dia</h3>
+        <div id="feeding-bars" class="bars"></div>
+        <p class="caption">Minutos de cada hora em que o lote esteve se alimentando.</p>
       </div>
     </section>
 
-    <section class="card" aria-labelledby="detail-heading">
-      <h2 id="detail-heading">Detalhamento por Lote</h2>
-      <div id="lot-tabs" class="lot-tabs" role="tablist" aria-label="Selecionar Lote"></div>
-
-      <div id="lot-detail" class="detail-stack">
-        <div id="lot-kpis"></div>
-
+    <details id="technical-details">
+      <summary>Detalhes técnicos</summary>
+      <div class="tech">
         <div>
-          <h3>Alertas de Manejo</h3>
-          <div id="lot-alerts" class="alerts-list"></div>
+          <h3>Sobre os dados</h3>
+          __TECH_NOTICE_HTML__
         </div>
-
         <div>
-          <h3>Leituras Diárias de Cocho (FBSI — Escala SDSU)</h3>
+          <h3>Todos os lotes</h3>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Horário</th>
-                  <th>Amostra FBSI (name_id)</th>
-                  <th>Fazenda</th>
-                  <th>Escore SDSU</th>
-                  <th>Confiança</th>
-                  <th>Ação Recomendada</th>
+                  <th>Lote</th><th>Perfil</th><th>Escore de cocho</th><th>Ação</th>
+                  <th>Alimentação (min/h)</th><th>Água (min/h)</th>
+                  <th>Ruminação (min/h)</th><th>Alertas</th><th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="overview-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div>
+          <h3>Leituras de cocho do lote selecionado</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Horário</th><th>Amostra</th><th>Fazenda</th><th>Escore</th>
+                  <th>Confiança</th><th>Ação</th>
                 </tr>
               </thead>
               <tbody id="bunk-tbody"></tbody>
             </table>
           </div>
         </div>
-
         <div>
-          <h3>Comportamento Horário (min/h) e Rastreabilidade CVB</h3>
-          <div class="legend" aria-label="Legenda de comportamentos">
-            <span class="legend-item">
-              <span class="swatch" style="background: var(--bar-feed)"></span>Alimentação (grazing)
-            </span>
-            <span class="legend-item">
-              <span class="swatch" style="background: var(--bar-drink)"></span>Água (drinking)
-            </span>
-            <span class="legend-item">
-              <span class="swatch" style="background: var(--bar-rum)"></span>Ruminação (ruminating)
-            </span>
-            <span class="legend-item">
-              <span class="swatch" style="background: var(--bar-rest)"></span>
-              Descanso / Outros (resting)
-            </span>
-          </div>
-          <div id="hourly-bars" class="bars-wrap"></div>
+          <h3>Comportamento por hora do lote selecionado (min/h)</h3>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Hora</th>
-                  <th>Alimentação (min/h)</th>
-                  <th>Água (min/h)</th>
-                  <th>Ruminação (min/h)</th>
-                  <th>Descanso / Outros (min/h)</th>
-                  <th>Clipes CVB</th>
+                  <th>Hora</th><th>Alimentação</th><th>Água</th><th>Ruminação</th>
+                  <th>Descanso e outros</th><th>Clipes de vídeo</th>
                 </tr>
               </thead>
               <tbody id="hourly-tbody"></tbody>
             </table>
           </div>
         </div>
+        <div>
+          <h3>Modelos e predições</h3>
+          __PROVENANCE_HTML__
+        </div>
       </div>
-    </section>
+    </details>
 
-    <footer id="provenance-footer" class="footer">
-      <div>
-        <h3 style="margin: 0 0 0.55rem;">Proveniência dos Modelos e Predições</h3>
-        __PROVENANCE_HTML__
-      </div>
-      <div>
-        <h3 style="margin: 0 0 0.45rem;">Licenças (<code>RNF07</code>)</h3>
-        <ul class="licenses-list">
-          <li><strong>Código-fonte do painel e empacotamento:</strong> MIT</li>
-          <li><strong>Dataset FBSI (UFMG/UFJF):</strong> CC BY 4.0</li>
-          <li><strong>Dataset CVB (CSIRO):</strong> CC BY-NC-SA 4.0</li>
-        </ul>
-      </div>
+    <footer class="footer">
+      <p>
+        Código MIT · Fotos de cocho FBSI (UFMG/UFJF), CC BY 4.0 ·
+        Vídeos CVB (CSIRO), CC BY-NC-SA 4.0
+      </p>
     </footer>
   </main>
 
   <noscript>
-    <p style="max-width:1180px;margin:0 auto 2rem;padding:0 1rem;color:#991b1b;">
-      Ative o JavaScript no navegador para interagir com as abas dos lotes Lote 01 a Lote 04.
+    <p style="max-width:960px;margin:0 auto 2rem;padding:0 1rem;color:#991b1b;">
+      Ative o JavaScript no navegador para ver os lotes.
     </p>
   </noscript>
 
@@ -1034,33 +882,28 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
           .replace(/'/g, "&#39;");
       }
 
-      function actionPill(action) {
-        var norm = String(action || "").toLowerCase();
-        var cls = norm === "aumentar"
-          ? "pill-aumentar"
-          : (norm === "reduzir" ? "pill-reduzir" : "pill-manter");
-        return '<span class="pill ' + cls + '">' + escapeHtml(action) + "</span>";
+      var formatters = {};
+      function fmt(value, digits) {
+        var d = digits == null ? 1 : digits;
+        if (!formatters[d]) {
+          formatters[d] = new Intl.NumberFormat("pt-BR", {
+            minimumFractionDigits: d,
+            maximumFractionDigits: d
+          });
+        }
+        return formatters[d].format(Number(value || 0));
       }
 
-      function severityPill(severity, label) {
+      function statusClass(severity) {
         var norm = String(severity || "").toLowerCase();
-        var cls = norm === "alta" ? "pill-alta" : (norm === "media" ? "pill-media" : "pill-none");
-        var text = label || (norm === "alta" ? "ALTA" : (norm === "media" ? "MÉDIA" : "Nenhum"));
-        return '<span class="pill ' + cls + '">' + escapeHtml(text) + "</span>";
+        if (norm === "alta") return "status-crit";
+        if (norm === "media") return "status-warn";
+        return "status-ok";
       }
 
-      function miniBarCell(val, colorVar) {
-        var num = Number(val || 0);
-        var pct = Math.max(0, Math.min(100, (num / 60.0) * 100.0));
-        return (
-          '<div class="mini-bar-wrap">' +
-            '<div class="mini-track">' +
-              '<div class="mini-fill" style="width:' + pct.toFixed(1) +
-              "%;background:" + colorVar + ';"></div>' +
-            "</div>" +
-            "<span>" + num.toFixed(1) + "</span>" +
-          "</div>"
-        );
+      function statusChip(severity, label) {
+        return '<span class="status ' + statusClass(severity) + '">' +
+          escapeHtml(label) + "</span>";
       }
 
       var dataEl = document.getElementById("simulated-day-data");
@@ -1071,45 +914,20 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
 
       var selectedLotId = lots[0].lot_id;
 
-      function renderOverview() {
-        var tbody = document.getElementById("overview-tbody");
-        tbody.innerHTML = lots.map(function (lot) {
-          var s = lot.summary || {};
-          var rowCls = "overview-row" + (lot.lot_id === selectedLotId ? " active-row" : "");
-          return (
-            '<tr class="' + rowCls + '" data-lot-id="' + escapeHtml(lot.lot_id) + '">' +
-              "<td><strong>" + escapeHtml(lot.lot_id) + "</strong></td>" +
-              "<td>" + escapeHtml(lot.profile_label) + "</td>" +
-              "<td>" + Number(s.mean_bunk_score || 0).toFixed(2) + "</td>" +
-              "<td>" + actionPill(s.predominant_action) + "</td>" +
-              "<td>" + Number(s.avg_feeding_minutes || 0).toFixed(1) + "</td>" +
-              "<td>" + Number(s.avg_drinking_minutes || 0).toFixed(1) + "</td>" +
-              "<td>" + Number(s.avg_ruminating_minutes || 0).toFixed(1) + "</td>" +
-              "<td>" + Number(s.alert_count || 0) + "</td>" +
-              "<td>" + severityPill(s.highest_severity, s.highest_severity_label) + "</td>" +
-            "</tr>"
-          );
-        }).join("");
-
-        Array.prototype.forEach.call(tbody.querySelectorAll("tr[data-lot-id]"), function (row) {
-          row.addEventListener("click", function () {
-            selectLot(row.getAttribute("data-lot-id"));
-          });
-        });
-      }
-
       function renderTabs() {
         var tabsEl = document.getElementById("lot-tabs");
         tabsEl.innerHTML = lots.map(function (lot) {
           var s = lot.summary || {};
-          var sel = lot.lot_id === selectedLotId ? "true" : "false";
-          var sevBadge = severityPill(s.highest_severity, s.highest_severity_label);
+          var selected = lot.lot_id === selectedLotId;
           return (
-            '<button type="button" role="tab" class="lot-tab" aria-selected="' + sel +
-            '" data-lot-id="' + escapeHtml(lot.lot_id) + '">' +
-              '<span class="lot-tab-head"><span>' + escapeHtml(lot.lot_id) + "</span>" +
-              sevBadge + "</span>" +
-              '<span class="lot-tab-sub">' + escapeHtml(lot.profile_label) + "</span>" +
+            '<button type="button" role="tab" class="lot-tab" aria-controls="lot-panel"' +
+            ' aria-selected="' + (selected ? "true" : "false") + '"' +
+            ' tabindex="' + (selected ? "0" : "-1") + '"' +
+            ' data-lot-id="' + escapeHtml(lot.lot_id) + '">' +
+              '<span class="lot-name">' + escapeHtml(lot.lot_id) + "</span>" +
+              '<span class="lot-profile">' + escapeHtml(lot.profile_label) + "</span>" +
+              statusChip(s.highest_severity, s.status_label) +
+              '<span class="lot-action">' + escapeHtml(s.action_label) + "</span>" +
             "</button>"
           );
         }).join("");
@@ -1117,138 +935,146 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
         var buttons = tabsEl.querySelectorAll("button[data-lot-id]");
         Array.prototype.forEach.call(buttons, function (btn, idx) {
           btn.addEventListener("click", function () {
-            selectLot(btn.getAttribute("data-lot-id"));
+            selectLot(btn.getAttribute("data-lot-id"), document.activeElement === btn);
           });
           btn.addEventListener("keydown", function (ev) {
             if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+              ev.preventDefault();
               var delta = ev.key === "ArrowRight" ? 1 : -1;
               var nextIdx = (idx + delta + buttons.length) % buttons.length;
-              buttons[nextIdx].focus();
-              selectLot(buttons[nextIdx].getAttribute("data-lot-id"));
+              selectLot(buttons[nextIdx].getAttribute("data-lot-id"), true);
             }
           });
         });
       }
 
-      function kpiCard(label, valHtml) {
+      function kpi(label, value, hint) {
         return (
-          '<div class="kpi"><div class="kpi-label">' + label +
-          '</div><div class="kpi-value">' + valHtml + "</div></div>"
+          '<div class="kpi"><div class="kpi-label">' + label + "</div>" +
+          '<div class="kpi-value">' + value + "</div>" +
+          (hint ? '<div class="kpi-hint">' + hint + "</div>" : "") +
+          "</div>"
         );
       }
 
-      function renderLotDetail() {
-        var lot = lots.filter(function (item) {
-          return item.lot_id === selectedLotId;
-        })[0] || lots[0];
+      function renderPanel(lot) {
         var s = lot.summary || {};
-        var sevBadge = severityPill(s.highest_severity, s.highest_severity_label);
-
-        document.getElementById("lot-kpis").innerHTML =
-          "<h3>" + escapeHtml(lot.lot_name) + "</h3>" +
-          '<div class="kpi-grid">' +
-            kpiCard("Escore Médio SDSU", Number(s.mean_bunk_score || 0).toFixed(2)) +
-            kpiCard("Ação Predominante", actionPill(s.predominant_action)) +
-            kpiCard("Alimentação Média", Number(s.avg_feeding_minutes || 0).toFixed(1) + " min/h") +
-            kpiCard("Água Média", Number(s.avg_drinking_minutes || 0).toFixed(1) + " min/h") +
-            kpiCard(
-              "Ruminação Média", Number(s.avg_ruminating_minutes || 0).toFixed(1) + " min/h"
-            ) +
-            kpiCard("Alertas Ativos", Number(s.alert_count || 0) + " " + sevBadge) +
+        document.getElementById("lot-header").innerHTML =
+          "<h2>" + escapeHtml(lot.lot_id) + " · " + escapeHtml(lot.profile_label) + "</h2>" +
+          '<div class="kpis">' +
+            kpi("Ação do dia", escapeHtml(s.action_label)) +
+            kpi("Escore de cocho", fmt(s.mean_bunk_score, 2), "de 0 (sem sobra) a 4") +
+            kpi("Atividade alimentar", fmt(s.avg_feeding_minutes) + " min/h", "média por hora") +
           "</div>";
 
         var alerts = Array.isArray(lot.alerts) ? lot.alerts : [];
-        var alertsEl = document.getElementById("lot-alerts");
-        if (!alerts.length) {
-          alertsEl.innerHTML = '<div class="alert-empty">Nenhum alerta ativo para este lote.</div>';
-        } else {
-          alertsEl.innerHTML = alerts.map(function (alert) {
-            var sevClass = alert.severity === "alta" ? "sev-alta" : "sev-media";
-            return (
-              '<article class="alert-card ' + sevClass + '">' +
-                '<div class="alert-head">' +
-                  severityPill(alert.severity, alert.severity_label) +
-                  '<span class="alert-title">' + escapeHtml(alert.title) + "</span>" +
-                  "<code>" + escapeHtml(alert.rule_id) + "</code>" +
-                "</div>" +
-                '<div class="alert-body">' +
-                  "<p><strong>Diagnóstico:</strong> " + escapeHtml(alert.message) + "</p>" +
-                  "<p><strong>Recomendação:</strong> " + escapeHtml(alert.recommendation) + "</p>" +
-                "</div>" +
-              "</article>"
-            );
-          }).join("");
-        }
+        document.getElementById("lot-alerts").innerHTML = alerts.length
+          ? alerts.map(function (alert) {
+              var tone = alert.severity === "alta" ? "alert-crit" : "alert-warn";
+              return (
+                '<article class="alert ' + tone + '">' +
+                  statusChip(alert.severity, alert.status_label) +
+                  "<h4>" + escapeHtml(alert.title) + "</h4>" +
+                  "<p>" + escapeHtml(alert.message) + "</p>" +
+                  '<p><span class="alert-rec-label">Recomendação:</span> ' +
+                    escapeHtml(alert.recommendation) + "</p>" +
+                "</article>"
+              );
+            }).join("")
+          : '<p class="empty">Nenhum alerta para este lote.</p>';
+
+        var hours = Array.isArray(lot.hourly_activities) ? lot.hourly_activities : [];
+        document.getElementById("feeding-bars").innerHTML = hours.map(function (h) {
+          var minutes = Number(h.feeding_minutes || 0);
+          var pct = Math.max(0, Math.min(100, (minutes / 60.0) * 100.0));
+          return (
+            '<div class="bar-row">' +
+              "<span>" + escapeHtml(h.hour_label) + "</span>" +
+              '<div class="bar-track" role="img" aria-label="' +
+                escapeHtml(h.hour_label) + ": " + fmt(minutes) + ' minutos">' +
+                '<div class="bar-fill" style="width:' + pct.toFixed(1) + '%"></div>' +
+              "</div>" +
+              '<span class="bar-value">' + fmt(minutes) + " min</span>" +
+            "</div>"
+          );
+        }).join("");
+      }
+
+      function renderTechnical(lot) {
+        document.getElementById("overview-tbody").innerHTML = lots.map(function (item) {
+          var s = item.summary || {};
+          return (
+            "<tr>" +
+              "<td>" + escapeHtml(item.lot_id) + "</td>" +
+              "<td>" + escapeHtml(item.profile_label) + "</td>" +
+              "<td>" + fmt(s.mean_bunk_score, 2) + "</td>" +
+              "<td>" + escapeHtml(s.action_label) + "</td>" +
+              "<td>" + fmt(s.avg_feeding_minutes) + "</td>" +
+              "<td>" + fmt(s.avg_drinking_minutes) + "</td>" +
+              "<td>" + fmt(s.avg_ruminating_minutes) + "</td>" +
+              "<td>" + Number(s.alert_count || 0) + "</td>" +
+              "<td>" + escapeHtml(s.status_label) + "</td>" +
+            "</tr>"
+          );
+        }).join("");
 
         var readings = Array.isArray(lot.bunk_readings) ? lot.bunk_readings : [];
         document.getElementById("bunk-tbody").innerHTML = readings.map(function (r) {
-          var confText = r.confidence == null ? "—" : Number(r.confidence).toFixed(2);
           return (
             "<tr>" +
-              "<td><strong>" + escapeHtml(r.feeding_time) + "</strong></td>" +
+              "<td>" + escapeHtml(r.feeding_time) + "</td>" +
               "<td><code>" + escapeHtml(r.name_id || "—") + "</code></td>" +
               "<td>" + escapeHtml(r.farm == null ? "—" : r.farm) + "</td>" +
-              "<td>" + Number(r.score || 0).toFixed(1) + "</td>" +
-              "<td>" + escapeHtml(confText) + "</td>" +
-              "<td>" + actionPill(r.action) + "</td>" +
+              "<td>" + fmt(r.score) + "</td>" +
+              "<td>" + (r.confidence == null ? "—" : fmt(r.confidence, 2)) + "</td>" +
+              "<td>" + escapeHtml(r.action_label) + "</td>" +
             "</tr>"
           );
         }).join("");
 
         var hours = Array.isArray(lot.hourly_activities) ? lot.hourly_activities : [];
-        function barSeg(pct, colorVar) {
-          return '<div class="bar-seg" style="width:' + pct.toFixed(2) +
-            "%;background:" + colorVar + ';"></div>';
-        }
-        document.getElementById("hourly-bars").innerHTML = hours.map(function (h) {
-          var feed = Number(h.feeding_minutes || 0);
-          var drink = Number(h.drinking_minutes || 0);
-          var rum = Number(h.ruminating_minutes || 0);
-          var rest = Number(h.resting_minutes || 0);
-          var pFeed = Math.max(0, (feed / 60.0) * 100.0);
-          var pDrink = Math.max(0, (drink / 60.0) * 100.0);
-          var pRum = Math.max(0, (rum / 60.0) * 100.0);
-          var pRest = Math.max(0, 100.0 - pFeed - pDrink - pRum);
-          var summaryText = "Alim " + feed.toFixed(1) + " · Água " + drink.toFixed(1) +
-            " · Rum " + rum.toFixed(1) + " · Desc " + rest.toFixed(1) + " min/h";
-          return (
-            '<div class="bar-row">' +
-              '<span class="bar-hour">' + escapeHtml(h.hour_label) + "</span>" +
-              '<div class="bar-track" title="' + escapeHtml(summaryText) + '">' +
-                barSeg(pFeed, "var(--bar-feed)") +
-                barSeg(pDrink, "var(--bar-drink)") +
-                barSeg(pRum, "var(--bar-rum)") +
-                barSeg(pRest, "var(--bar-rest)") +
-              "</div>" +
-              '<span class="bar-values">' + summaryText + "</span>" +
-            "</div>"
-          );
-        }).join("");
-
         document.getElementById("hourly-tbody").innerHTML = hours.map(function (h) {
-          var clips = Array.isArray(h.clip_ids) && h.clip_ids.length ? h.clip_ids.join(", ") : "—";
+          var clips = Array.isArray(h.clip_ids) && h.clip_ids.length
+            ? h.clip_ids.map(function (c) { return "<code>" + escapeHtml(c) + "</code>"; })
+                .join(" ")
+            : "—";
           return (
             "<tr>" +
-              "<td><strong>" + escapeHtml(h.hour_label) + "</strong></td>" +
-              "<td>" + miniBarCell(h.feeding_minutes, "var(--bar-feed)") + "</td>" +
-              "<td>" + miniBarCell(h.drinking_minutes, "var(--bar-drink)") + "</td>" +
-              "<td>" + miniBarCell(h.ruminating_minutes, "var(--bar-rum)") + "</td>" +
-              "<td>" + miniBarCell(h.resting_minutes, "var(--bar-rest)") + "</td>" +
-              "<td><code>" + escapeHtml(clips) + "</code></td>" +
+              "<td>" + escapeHtml(h.hour_label) + "</td>" +
+              "<td>" + fmt(h.feeding_minutes) + "</td>" +
+              "<td>" + fmt(h.drinking_minutes) + "</td>" +
+              "<td>" + fmt(h.ruminating_minutes) + "</td>" +
+              "<td>" + fmt(h.resting_minutes) + "</td>" +
+              "<td>" + clips + "</td>" +
             "</tr>"
           );
         }).join("");
       }
 
-      function selectLot(lotId) {
-        if (!lotId) return;
-        selectedLotId = lotId;
-        renderOverview();
-        renderTabs();
-        renderLotDetail();
+      function updateTabs() {
+        var buttons = document.querySelectorAll("#lot-tabs button[data-lot-id]");
+        Array.prototype.forEach.call(buttons, function (btn) {
+          var selected = btn.getAttribute("data-lot-id") === selectedLotId;
+          btn.setAttribute("aria-selected", selected ? "true" : "false");
+          btn.setAttribute("tabindex", selected ? "0" : "-1");
+        });
       }
 
-      selectLot(selectedLotId);
+      function selectLot(lotId, moveFocus) {
+        if (!lotId) return;
+        selectedLotId = lotId;
+        var lot = lots.filter(function (item) { return item.lot_id === lotId; })[0] || lots[0];
+        updateTabs();
+        renderPanel(lot);
+        renderTechnical(lot);
+        if (moveFocus) {
+          var active = document.querySelector('#lot-tabs [aria-selected="true"]');
+          if (active) active.focus();
+        }
+      }
+
+      renderTabs();
+      selectLot(selectedLotId, false);
     })();
   </script>
 </body>
@@ -1258,20 +1084,18 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
 
 def _render_static_index_html(payload: Mapping[str, Any], *, raw_json: str) -> str:
     notice = payload["notice"]
-    rnf06_html = (
+    tech_notice_html = (
         f"<p>{_markdown_inline_to_html(str(notice['rnf06_text']))}</p>"
-        '<div class="notice-meta">'
-        '<span class="pill pill-origin"><strong>Origem:</strong> '
-        f"<code>{html.escape(str(payload['data_origin']))}</code></span>"
-        f"<span>{html.escape(str(notice['origin_description']))}</span>"
-        f"<span><code>schema_version={html.escape(str(payload['schema_version']))}</code></span>"
-        f"<span><code>seed={html.escape(str(payload['seed']))}</code></span>"
-        "</div>"
+        f"<p>Origem dos dados: <code>{html.escape(str(payload['data_origin']))}</code>, "
+        f"{html.escape(str(notice['origin_description']))}. "
+        f"<code>schema_version={html.escape(str(payload['schema_version']))}</code> "
+        f"<code>seed={html.escape(str(payload['seed']))}</code></p>"
     )
     provenance_html = _render_provenance_footer_html(payload)
     safe_embedded_json = raw_json.strip().replace("</", "<\\/").replace("<!--", "<\\!--")
     return (
-        _STATIC_INDEX_HTML_TEMPLATE.replace("__RNF06_BANNER_HTML__", rnf06_html)
+        _STATIC_INDEX_HTML_TEMPLATE.replace("__NOTICE_SHORT__", html.escape(notice["short_text"]))
+        .replace("__TECH_NOTICE_HTML__", tech_notice_html)
         .replace("__PROVENANCE_HTML__", provenance_html)
         .replace("__SIMULATED_DAY_JSON__", safe_embedded_json)
     )
@@ -1654,6 +1478,9 @@ _EMBEDDED_DATA_SCRIPT_RE = re.compile(
 )
 _ALL_SCRIPT_TAGS_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.DOTALL | re.IGNORECASE)
 _EXTERNAL_SCRIPT_RE = re.compile(r"<script\b[^>]*\bsrc\s*=", re.IGNORECASE)
+_NOTICE_BANNER_RE = re.compile(
+    r'<section id="rnf06-notice-banner"[^>]*>(.*?)</section>', re.DOTALL | re.IGNORECASE
+)
 _EXTERNAL_LINK_RE = re.compile(r"<link\b[^>]*\bhref\s*=\s*[\"']https?://", re.IGNORECASE)
 
 
@@ -1798,6 +1625,14 @@ def verify_hf_static_space_bundle(
         raise ValueError(
             f"Aviso permanente RNF06 (dia simulado, FBSI, CVB, {data_origin}) "
             f"ausente no HTML visível de {index_path}."
+        )
+
+    notice_payload = embedded_data.get("notice")
+    short_text = notice_payload.get("short_text") if isinstance(notice_payload, dict) else None
+    banner_match = _NOTICE_BANNER_RE.search(visible_html)
+    if not short_text or banner_match is None or short_text not in banner_match.group(1):
+        raise ValueError(
+            f"Aviso curto de dia simulado ausente da faixa #rnf06-notice-banner em {index_path}."
         )
 
     return {
