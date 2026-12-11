@@ -661,6 +661,45 @@ def test_rnf06_notice_constant_and_banner_both_origins(
     assert SCHEMA_VERSION in frozen_banner
 
 
+def test_lot_status_label_maps_severity_to_plain_language() -> None:
+    """Severidade vira status em linguagem do produtor."""
+    from app.dashboard import lot_status_label
+
+    assert lot_status_label(None) == "Tudo certo"
+    assert lot_status_label(AlertSeverity.MEDIA) == "Atenção"
+    assert lot_status_label(AlertSeverity.ALTA) == "Crítico"
+
+
+def test_action_label_accepts_enum_and_string() -> None:
+    """Ação de manejo vira rótulo legível."""
+    from app.dashboard import action_label
+
+    assert action_label(ManagementAction.MANTER) == "Manter oferta"
+    assert action_label(ManagementAction.REDUZIR) == "Reduzir oferta"
+    assert action_label("aumentar") == "Aumentar oferta"
+
+
+def test_format_number_ptbr_uses_comma_decimal() -> None:
+    """Números exibidos usam vírgula decimal."""
+    from app.dashboard import format_number_ptbr
+
+    assert format_number_ptbr(3.84) == "3,8"
+    assert format_number_ptbr(2.333, 2) == "2,33"
+    assert format_number_ptbr(15) == "15,0"
+
+
+def test_short_notice_is_plain_and_mentions_domains() -> None:
+    """Aviso curto da faixa cobre simulação e domínios sem jargão."""
+    from app.dashboard import SIMULATION_NOTICE_SHORT
+
+    lower = SIMULATION_NOTICE_SHORT.lower()
+    assert "dia simulado" in lower
+    assert "brasil" in lower
+    assert "austrália" in lower
+    for jargon in ("RNF", "FBSI", "CVB", "`", "**"):
+        assert jargon not in SIMULATION_NOTICE_SHORT
+
+
 def test_pure_formatters_overview_bunk_hourly_chart_and_alerts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -672,6 +711,7 @@ def test_pure_formatters_overview_bunk_hourly_chart_and_alerts(
         format_lot_alerts_markdown,
         format_lot_summary_markdown,
         format_lots_overview_table,
+        format_number_ptbr,
         render_lot_detail,
     )
 
@@ -696,14 +736,22 @@ def test_pure_formatters_overview_bunk_hourly_chart_and_alerts(
     assert "nenhum alerta ativo" in lot1_alerts_md.lower()
 
     lot2_alerts_md = format_lot_alerts_markdown(lot2)
-    assert "ALTA" in lot2_alerts_md
-    assert AlertRuleId.HIGH_LEFTOVER_LOW_FEEDING.value in lot2_alerts_md
+    assert "Crítico" in lot2_alerts_md
+    assert AlertRuleId.HIGH_LEFTOVER_LOW_FEEDING.value not in lot2_alerts_md
+    assert "`" not in lot2_alerts_md
+    assert "=" not in lot2_alerts_md
     assert lot2.alerts[0].title in lot2_alerts_md
     assert lot2.alerts[0].recommendation in lot2_alerts_md
 
     lot1_summary_md = format_lot_summary_markdown(lot1)
     assert lot1.lot_id in lot1_summary_md
-    assert str(lot1.predominant_action) in lot1_summary_md
+    assert "Manter oferta" in lot1_summary_md
+    assert "Tudo certo" in lot1_summary_md
+    assert "`" not in lot1_summary_md
+    assert "SDSU" not in lot1_summary_md
+    lot2_summary_md = format_lot_summary_markdown(lot2)
+    assert "Crítico" in lot2_summary_md
+    assert format_number_ptbr(lot2.avg_feeding_minutes) in lot2_summary_md
 
     bunk_df = format_bunk_readings_table(lot1)
     assert len(bunk_df) == 3
@@ -727,7 +775,8 @@ def test_pure_formatters_overview_bunk_hourly_chart_and_alerts(
         assert len(c_df) == 8
         assert len(h_df) == 8
         if lot.alerts:
-            assert lot.alerts[0].rule_id.value in alerts_md
+            assert lot.alerts[0].rule_id.value not in alerts_md
+            assert lot.alerts[0].title in alerts_md
         else:
             assert "nenhum alerta ativo" in alerts_md.lower()
 

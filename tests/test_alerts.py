@@ -128,8 +128,10 @@ def test_high_leftover_low_feeding_triggers() -> None:
     assert alert.lot_id == "Lote 02"
     assert alert.rule_id == AlertRuleId.HIGH_LEFTOVER_LOW_FEEDING
     assert alert.severity == AlertSeverity.ALTA
-    assert "Lote 02" in alert.message
-    assert "8.0" in alert.message or "8,0" in alert.message
+    assert alert.message == (
+        "Sobra alta no trato das 13:00, com atividade alimentar média de 8,0 min/h "
+        "(esperado acima de 15,0 min/h)."
+    )
     assert "reduz" in alert.recommendation.lower()
     assert alert.evidence["avg_feeding_minutes"] == pytest.approx(8.0)
     assert alert.evidence["threshold"] == pytest.approx(15.0)
@@ -173,6 +175,32 @@ def test_clean_bunk_high_feeding_triggers(avg_feeding: float) -> None:
     assert alert.evidence["avg_feeding_minutes"] == pytest.approx(avg_feeding)
     assert alert.evidence["threshold"] == pytest.approx(30.0)
     assert len(alert.evidence["trigger_feedings"]) == 1
+
+
+def test_alert_messages_are_plain_language() -> None:
+    """Mensagens sem prefixo do lote, colchetes, operadores ou ponto decimal."""
+    high = evaluate_lot_alerts("Lote 02", _make_readings([2.0, 3.0, 2.0]), _make_hours([3.8]))
+    assert high[0].message.startswith("Sobra alta nos tratos das 07:00, 13:00 e 18:00,")
+
+    clean = evaluate_lot_alerts("Lote 03", _make_readings([0.0, 0.5, 1.0]), _make_hours([42.1]))
+    assert clean[0].message == (
+        "Cocho limpo nos tratos das 07:00 e 13:00, com atividade alimentar média de "
+        "42,1 min/h (acima de 30,0 min/h). Pode estar faltando ração."
+    )
+
+    critical = evaluate_lot_alerts("Lote 04", _make_readings([3.0, 4.0, 1.0]), _make_hours([20.0]))
+    assert critical[0].message == (
+        "Sobra crítica (escore 3,0 ou mais) nos tratos das 07:00 e 13:00: "
+        "2 de 3 tratos do dia, 2 seguidos."
+    )
+
+    for alert in [*high, *clean, *critical]:
+        for smell in ("Lote", "[", "]", ">=", "—", "(s)"):
+            assert smell not in alert.message
+            assert smell not in alert.title
+            assert smell not in alert.recommendation
+        assert "/" not in alert.title
+        assert "/" not in alert.recommendation
 
 
 @pytest.mark.parametrize(
