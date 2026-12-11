@@ -757,7 +757,7 @@ def test_static_index_visible_ui_is_plain_and_progressive(tmp_path: Path) -> Non
     )
     assert details is not None
     assert '<details id="technical-details" open' not in html_text
-    for trace in ("RNF06", "FBSI", "CVB", "frozen_test_predictions", "lstm"):
+    for trace in ("dia simulado", "conjunto de teste", "FBSI", "CVB", "LSTM"):
         assert trace in details.group(1)
 
     style = re.search(r"<style>(.*?)</style>", html_text, flags=re.DOTALL).group(1)
@@ -827,9 +827,11 @@ def test_build_hf_static_space_bundle_provenance_sha256_and_without_manifest(
     )
     assert res_hashes["has_bundle_manifest"] is True
     html_hashes = (space_hashes / "index.html").read_text(encoding="utf-8")
-    assert sha_a in html_hashes
-    assert sha_b in html_hashes
-    assert sha_yolo in html_hashes
+    embedded_hashes = json.dumps(_extract_embedded_static_json(html_hashes))
+    markup_hashes = re.sub(r"<script\b.*?</script>", "", html_hashes, flags=re.DOTALL)
+    for sha in (sha_a, sha_b, sha_yolo):
+        assert sha in embedded_hashes
+        assert sha not in markup_hashes
 
     bundle_no_manifest = tmp_path / "bundle_no_manifest"
     _create_frozen_bundle(bundle_no_manifest, include_manifest=False)
@@ -1007,7 +1009,7 @@ def test_verify_hf_static_space_bundle_validates_frozen_and_rejects_tampering(
     head_html, marker, tail_html = html_orig.partition('<script id="simulated-day-data"')
     assert marker
     (no_notice / "index.html").write_text(
-        head_html.replace("RNF06", "REMOVED") + marker + tail_html,
+        head_html.replace("FBSI", "REMOVED") + marker + tail_html,
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="RNF06"):
@@ -1098,3 +1100,88 @@ def test_cli_static_sdk_build_and_verify_exit_codes(tmp_path: Path) -> None:
     )
     assert fail_proc.returncode != 0
     assert not missing_space_dir.exists()
+
+
+def test_static_technical_details_use_plain_scientific_language(tmp_path: Path) -> None:
+    """Detalhes técnicos em linguagem natural, sem jargão de implementação nem travessão."""
+    from deploy.build_hf_space import build_hf_static_space_bundle, verify_hf_static_space_bundle
+
+    bundle_dir = tmp_path / "panel_test_bundle"
+    _create_frozen_bundle(bundle_dir, include_manifest=False)
+    manifest = {
+        "schema_version": "1.0",
+        "module_a": {
+            "model_name": "multiclass",
+            "mode": "multiclass",
+            "backbone": "resnet50",
+            "selected_on_val": True,
+            "checkpoint_sha256": "a" * 64,
+            "num_samples": 227,
+        },
+        "module_b": {
+            "model_name": "lstm",
+            "arch": "lstm",
+            "selected_on_val": True,
+            "checkpoint_sha256": "b" * 64,
+            "num_clips": 67,
+            "num_windows": 2005,
+            "yolo": {"weights_path": "/content/ckpt/yolo_cvb_yolo11n_seed42_best.pt"},
+        },
+    }
+    (bundle_dir / "bundle_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    space_dir = tmp_path / "static_tech"
+    build_hf_static_space_bundle(space_dir, splits_dir=SPLITS_DIR, bundle_dir=bundle_dir)
+    verify_hf_static_space_bundle(space_dir)
+    html_text = (space_dir / "index.html").read_text(encoding="utf-8")
+
+    details = re.search(
+        r'<details id="technical-details"[^>]*>(.*?)</details>', html_text, flags=re.DOTALL
+    ).group(1)
+    for jargon in (
+        "<code",
+        "RNF",
+        "RF0",
+        "ADR",
+        "PRD",
+        "frozen_test_predictions",
+        "schema",
+        "SHA",
+        "sha256",
+        "checkpoint",
+        "Checkpoint",
+        ".pt",
+        "seed=",
+        "Issue",
+        "bundle",
+        "Bundle",
+        "split",
+        "×",
+        "Módulo",
+    ):
+        assert jargon not in details, f"Jargão nos detalhes técnicos: {jargon}"
+    for identifier in ("multiclass", "resnet50", "lstm", "yolo11n"):
+        assert not re.search(rf"\b{identifier}\b", details), f"Identificador cru: {identifier}"
+    for text in (
+        "dia simulado",
+        "conjunto de teste",
+        "FBSI",
+        "CVB",
+        "15 s",
+        "Semente aleatória: 42",
+        "ResNet-50",
+        "LSTM",
+        "YOLO11n",
+        "Escore SDSU",
+        "Probabilidade da classe prevista",
+        "Ingestão de água",
+        "227 imagens de teste",
+        "67 clipes de teste (2.005 janelas)",
+        "conjunto de validação",
+    ):
+        assert text in details, f"Ausente nos detalhes técnicos: {text}"
+
+    head_html, _, rest = html_text.partition('<script id="simulated-day-data"')
+    tail_html = rest.split("</script>", 1)[1]
+    for smell in ("—", "–"):
+        assert smell not in head_html + tail_html, f"Travessão na página: {smell}"
+    assert "<code>" not in tail_html
