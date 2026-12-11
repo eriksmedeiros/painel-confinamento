@@ -480,84 +480,97 @@ def _markdown_inline_to_html(text: str) -> str:
     return escaped
 
 
+_MODEL_DISPLAY_NAMES: dict[str, str] = {
+    "resnet50": "ResNet-50",
+    "efficientnet_b0": "EfficientNet-B0",
+    "vit_small_patch16_224": "ViT-S/16",
+    "lstm": "LSTM",
+    "gru": "GRU",
+    "transformer": "Transformer",
+}
+_TASK_DISPLAY_NAMES: dict[str, str] = {
+    "multiclass": "classificação multiclasse do escore SDSU",
+    "regression": "regressão do escore SDSU",
+    "ordinal": "classificação ordinal do escore SDSU",
+}
+_YOLO_NAME_RE = re.compile(r"yolo(v?\d+[nsmlx]?)", re.IGNORECASE)
+
+_STATIC_DATA_PARAGRAPHS: dict[str, tuple[str, ...]] = {
+    "frozen_test_predictions": (
+        "Este painel apresenta um dia simulado, montado apenas com predições dos modelos "
+        "treinados sobre o conjunto de teste. Esse conjunto não foi usado no treino nem na "
+        "escolha dos modelos.",
+    ),
+    "demo_test_metadata": (
+        "Este painel apresenta um dia simulado, montado com os rótulos do conjunto de teste, "
+        "sem executar os modelos treinados. Serve só para demonstrar o formato do painel.",
+    ),
+}
+_STATIC_DATA_COMMON: tuple[str, ...] = (
+    "As duas bases vêm de domínios distintos: fotos de cocho de confinamentos de bovinos de "
+    "corte no Brasil (FBSI, UFMG e UFJF) e vídeos de bovinos Angus a pasto na Austrália "
+    "(CVB, CSIRO). O comportamento exibido não foi observado em animais confinados.",
+    "Cada clipe de vídeo dura 15 s. Os minutos por hora são estimados multiplicando por 60 a "
+    "fração do clipe classificada em cada comportamento.",
+)
+
+
+def _display_model_name(raw: Any) -> str:
+    key = str(raw or "").strip()
+    return _MODEL_DISPLAY_NAMES.get(key.lower(), key)
+
+
+def _yolo_display_name(weights_path: Any) -> str:
+    match = _YOLO_NAME_RE.search(Path(str(weights_path or "")).name)
+    return f"YOLO{match.group(1)}" if match else "YOLO"
+
+
+def _format_count_ptbr(value: Any) -> str:
+    return f"{int(value):,}".replace(",", ".")
+
+
+def _render_static_data_html(payload: Mapping[str, Any]) -> str:
+    origin = str(payload.get("data_origin", ""))
+    paragraphs = _STATIC_DATA_PARAGRAPHS.get(origin, _STATIC_DATA_PARAGRAPHS["demo_test_metadata"])
+    texts = [*paragraphs, *_STATIC_DATA_COMMON, f"Semente aleatória: {payload.get('seed')}."]
+    return "".join(f"<p>{html.escape(text)}</p>" for text in texts)
+
+
 def _render_provenance_footer_html(payload: Mapping[str, Any]) -> str:
     provenance = payload.get("provenance") or {}
     manifest = provenance.get("bundle_manifest") if isinstance(provenance, Mapping) else None
     if not isinstance(manifest, Mapping):
-        return (
-            '<div class="provenance-empty">'
-            "<strong>Proveniência do Bundle:</strong> "
-            "<code>bundle_manifest.json</code> não incluído neste pacote "
-            f"(origem: <code>{html.escape(str(payload.get('data_origin', '')))}</code>)."
-            "</div>"
-        )
+        return "<p>Os modelos usados não estão registrados nesta versão do painel.</p>"
 
-    cards: list[str] = []
+    items: list[str] = []
     mod_a = manifest.get("module_a")
     if isinstance(mod_a, Mapping):
-        model_a_name = html.escape(str(mod_a.get("model_name", "—")))
-        backbone_a = (
-            f" (<code>{html.escape(str(mod_a['backbone']))}</code>)"
-            if mod_a.get("backbone")
-            else ""
-        )
-        parts_a = [f"<div><strong>Modelo:</strong> <code>{model_a_name}</code>{backbone_a}</div>"]
-        if mod_a.get("checkpoint_sha256"):
-            sha = html.escape(str(mod_a["checkpoint_sha256"]))
-            parts_a.append(
-                f'<div><strong>Checkpoint SHA-256:</strong> <code class="sha">{sha}</code></div>'
-            )
-        if mod_a.get("predictions_sha256"):
-            sha = html.escape(str(mod_a["predictions_sha256"]))
-            parts_a.append(
-                f'<div><strong>Predições SHA-256:</strong> <code class="sha">{sha}</code></div>'
-            )
-        cards.append(
-            '<div class="prov-card"><h4>Módulo A — Leitura de Cocho (FBSI / SDSU)</h4>'
-            + "".join(parts_a)
-            + "</div>"
-        )
+        arch = _display_model_name(mod_a.get("backbone"))
+        task = _TASK_DISPLAY_NAMES.get(str(mod_a.get("mode") or mod_a.get("model_name")))
+        text = "Leitura de cocho (FBSI): " + ", ".join(part for part in (arch, task) if part)
+        if mod_a.get("num_samples") is not None:
+            text += f". {_format_count_ptbr(mod_a['num_samples'])} imagens de teste"
+        items.append(text + ".")
 
     mod_b = manifest.get("module_b")
     if isinstance(mod_b, Mapping):
-        model_b_name = html.escape(str(mod_b.get("model_name", "—")))
-        parts_b = [f"<div><strong>Modelo Temporal:</strong> <code>{model_b_name}</code></div>"]
-        if mod_b.get("checkpoint_sha256"):
-            sha = html.escape(str(mod_b["checkpoint_sha256"]))
-            parts_b.append(
-                f'<div><strong>Checkpoint SHA-256:</strong> <code class="sha">{sha}</code></div>'
-            )
-        if mod_b.get("predictions_sha256"):
-            sha = html.escape(str(mod_b["predictions_sha256"]))
-            parts_b.append(
-                f'<div><strong>Predições SHA-256:</strong> <code class="sha">{sha}</code></div>'
-            )
+        temporal = _display_model_name(mod_b.get("arch") or mod_b.get("model_name"))
         yolo = mod_b.get("yolo")
+        text = "Comportamento em vídeo (CVB): "
         if isinstance(yolo, Mapping):
-            weights_name = (
-                Path(str(yolo["weights_path"])).name if yolo.get("weights_path") else "YOLO"
-            )
-            parts_b.append(
-                f"<div><strong>Detector:</strong> <code>{html.escape(weights_name)}</code></div>"
-            )
-            if yolo.get("checkpoint_sha256"):
-                sha = html.escape(str(yolo["checkpoint_sha256"]))
-                parts_b.append(
-                    f'<div><strong>YOLO SHA-256:</strong> <code class="sha">{sha}</code></div>'
-                )
-        cards.append(
-            '<div class="prov-card"><h4>Módulo B — Comportamento em Vídeo (CVB)</h4>'
-            + "".join(parts_b)
-            + "</div>"
-        )
+            text += f"detector {_yolo_display_name(yolo.get('weights_path'))} e "
+        text += f"classificador temporal {temporal}"
+        if mod_b.get("num_clips") is not None:
+            text += f". {_format_count_ptbr(mod_b['num_clips'])} clipes de teste"
+            if mod_b.get("num_windows") is not None:
+                text += f" ({_format_count_ptbr(mod_b['num_windows'])} janelas)"
+        items.append(text + ".")
 
-    if not cards:
-        return (
-            '<div class="provenance-empty">'
-            "<strong>Proveniência do Bundle:</strong> manifesto registrado sem detalhes de modelo."
-            "</div>"
-        )
-    return f'<div class="prov-grid">{"".join(cards)}</div>'
+    if not items:
+        return "<p>Os modelos usados não estão registrados nesta versão do painel.</p>"
+    if any(isinstance(mod, Mapping) and mod.get("selected_on_val") for mod in (mod_a, mod_b)):
+        items.append("Cada modelo foi escolhido pelo desempenho no conjunto de validação.")
+    return "<ul>" + "".join(f"<li>{html.escape(item)}</li>" for item in items) + "</ul>"
 
 
 _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
@@ -736,15 +749,7 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
     .tech { display: grid; gap: 1.25rem; margin-top: 1rem; font-size: 0.9rem; }
     .tech h3 { font-size: 0.95rem; margin-bottom: 0.5rem; }
     .tech p { margin: 0 0 0.5rem; }
-    .tech code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.85em;
-      background: var(--surface-alt);
-      border: 1px solid var(--border);
-      border-radius: 4px;
-      padding: 0 0.3em;
-    }
-    code.sha { word-break: break-all; }
+    .tech ul { margin: 0; padding-left: 1.2rem; }
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; }
     th, td {
@@ -754,17 +759,10 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
       vertical-align: top;
     }
     th { font-weight: 600; color: var(--muted); }
-    .prov-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 0.75rem;
-    }
-    .prov-card { display: grid; gap: 0.3rem; }
-    .prov-card h4 { font-size: 0.9rem; }
     .footer { font-size: 0.85rem; color: var(--muted); text-align: center; }
     .footer p { margin: 0; }
     .container > *, .tech > * { min-width: 0; }
-    code { overflow-wrap: anywhere; }
+    .tech td.clips { overflow-wrap: anywhere; min-width: 12rem; }
     :focus-visible { outline: 3px solid var(--primary); outline-offset: 2px; }
     @media (prefers-reduced-motion: reduce) {
       * { transition: none !important; }
@@ -812,9 +810,10 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
             <table>
               <thead>
                 <tr>
-                  <th>Lote</th><th>Perfil</th><th>Escore de cocho</th><th>Ação</th>
-                  <th>Alimentação (min/h)</th><th>Água (min/h)</th>
-                  <th>Ruminação (min/h)</th><th>Alertas</th><th>Status</th>
+                  <th>Lote</th><th>Perfil</th><th>Escore SDSU médio</th>
+                  <th>Ação de manejo</th><th>Alimentação, média (min/h)</th>
+                  <th>Ingestão de água, média (min/h)</th>
+                  <th>Ruminação, média (min/h)</th><th>Alertas</th><th>Situação</th>
                 </tr>
               </thead>
               <tbody id="overview-tbody"></tbody>
@@ -827,8 +826,8 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
             <table>
               <thead>
                 <tr>
-                  <th>Horário</th><th>Amostra</th><th>Fazenda</th><th>Escore</th>
-                  <th>Confiança</th><th>Ação</th>
+                  <th>Trato</th><th>Imagem</th><th>Fazenda</th><th>Escore SDSU</th>
+                  <th>Probabilidade da classe prevista</th><th>Ação de manejo</th>
                 </tr>
               </thead>
               <tbody id="bunk-tbody"></tbody>
@@ -841,8 +840,8 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
             <table>
               <thead>
                 <tr>
-                  <th>Hora</th><th>Alimentação</th><th>Água</th><th>Ruminação</th>
-                  <th>Descanso e outros</th><th>Clipes de vídeo</th>
+                  <th>Hora</th><th>Alimentação</th><th>Ingestão de água</th>
+                  <th>Ruminação</th><th>Descanso e outros</th><th>Clipes de vídeo</th>
                 </tr>
               </thead>
               <tbody id="hourly-tbody"></tbody>
@@ -850,7 +849,7 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
           </div>
         </div>
         <div>
-          <h3>Modelos e predições</h3>
+          <h3>Modelos</h3>
           __PROVENANCE_HTML__
         </div>
       </div>
@@ -1023,10 +1022,10 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
           return (
             "<tr>" +
               "<td>" + escapeHtml(r.feeding_time) + "</td>" +
-              "<td><code>" + escapeHtml(r.name_id || "—") + "</code></td>" +
-              "<td>" + escapeHtml(r.farm == null ? "—" : r.farm) + "</td>" +
+              "<td>" + escapeHtml(r.name_id || "") + "</td>" +
+              "<td>" + escapeHtml(r.farm == null ? "" : r.farm) + "</td>" +
               "<td>" + fmt(r.score) + "</td>" +
-              "<td>" + (r.confidence == null ? "—" : fmt(r.confidence, 2)) + "</td>" +
+              "<td>" + (r.confidence == null ? "" : fmt(r.confidence, 2)) + "</td>" +
               "<td>" + escapeHtml(r.action_label) + "</td>" +
             "</tr>"
           );
@@ -1035,9 +1034,8 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
         var hours = Array.isArray(lot.hourly_activities) ? lot.hourly_activities : [];
         document.getElementById("hourly-tbody").innerHTML = hours.map(function (h) {
           var clips = Array.isArray(h.clip_ids) && h.clip_ids.length
-            ? h.clip_ids.map(function (c) { return "<code>" + escapeHtml(c) + "</code>"; })
-                .join(" ")
-            : "—";
+            ? h.clip_ids.map(escapeHtml).join(", ")
+            : "";
           return (
             "<tr>" +
               "<td>" + escapeHtml(h.hour_label) + "</td>" +
@@ -1045,7 +1043,7 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
               "<td>" + fmt(h.drinking_minutes) + "</td>" +
               "<td>" + fmt(h.ruminating_minutes) + "</td>" +
               "<td>" + fmt(h.resting_minutes) + "</td>" +
-              "<td>" + clips + "</td>" +
+              '<td class="clips">' + clips + "</td>" +
             "</tr>"
           );
         }).join("");
@@ -1084,13 +1082,7 @@ _STATIC_INDEX_HTML_TEMPLATE: str = """<!DOCTYPE html>
 
 def _render_static_index_html(payload: Mapping[str, Any], *, raw_json: str) -> str:
     notice = payload["notice"]
-    tech_notice_html = (
-        f"<p>{_markdown_inline_to_html(str(notice['rnf06_text']))}</p>"
-        f"<p>Origem dos dados: <code>{html.escape(str(payload['data_origin']))}</code>, "
-        f"{html.escape(str(notice['origin_description']))}. "
-        f"<code>schema_version={html.escape(str(payload['schema_version']))}</code> "
-        f"<code>seed={html.escape(str(payload['seed']))}</code></p>"
-    )
+    tech_notice_html = _render_static_data_html(payload)
     provenance_html = _render_provenance_footer_html(payload)
     safe_embedded_json = raw_json.strip().replace("</", "<\\/").replace("<!--", "<\\!--")
     return (
@@ -1615,15 +1607,14 @@ def verify_hf_static_space_bundle(
 
     visible_html = _ALL_SCRIPT_TAGS_RE.sub("", html_text)
     rnf06_ok = (
-        "RNF06" in visible_html
-        and "dia simulado" in visible_html.lower()
+        "dia simulado" in visible_html.lower()
+        and "conjunto de teste" in visible_html
         and "FBSI" in visible_html
         and "CVB" in visible_html
-        and str(data_origin) in visible_html
     )
     if not rnf06_ok:
         raise ValueError(
-            f"Aviso permanente RNF06 (dia simulado, FBSI, CVB, {data_origin}) "
+            "Aviso permanente RNF06 (dia simulado, conjunto de teste, FBSI, CVB) "
             f"ausente no HTML visível de {index_path}."
         )
 
